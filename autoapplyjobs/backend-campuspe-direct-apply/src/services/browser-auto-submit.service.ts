@@ -91,7 +91,10 @@ function isPrivateIp(hostname: string): boolean {
   );
 }
 
-export function validatePublicApplicationUrl(value: string | null | undefined): string {
+export function validatePublicApplicationUrl(
+  value: string | null | undefined,
+  options: { allowLocalhost?: boolean } = {},
+): string {
   if (!value) {
     throw new AppError('INVALID_REQUEST', { message: 'Job does not have an application URL.' });
   }
@@ -108,12 +111,18 @@ export function validatePublicApplicationUrl(value: string | null | undefined): 
   }
 
   const hostname = parsed.hostname.toLowerCase();
-  if (
+  const isLocalHost =
     hostname === 'localhost' ||
     hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal') ||
-    isPrivateIp(hostname)
+    hostname === '127.0.0.1' ||
+    hostname === '::1';
+
+  if (
+    (!options.allowLocalhost || !isLocalHost) &&
+    (isLocalHost ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal') ||
+      isPrivateIp(hostname))
   ) {
     throw new AppError('INVALID_REQUEST', { message: 'Job application URL is not public.' });
   }
@@ -141,6 +150,7 @@ export class BrowserAutoSubmitService {
       applicationService: ApplicationService;
       requests: AutoApplyRequestRepository;
       clock: Clock;
+      allowLocalhostApplicationUrls?: boolean;
     },
     private readonly executor: BrowserExecutor,
   ) {}
@@ -195,6 +205,10 @@ export class BrowserAutoSubmitService {
       };
     }
 
+    // Prior needs_review / failed / manual_action_required rows are eligible for
+    // a conservative retry because they are not in ACTIVE_APPLICATION_STATUSES.
+    // Confirmed submitted / already_applied results never retry (handled above).
+
     const activeForJob = await this.deps.applicationService.getActiveForStudentAndJob(
       payload.student_id,
       payload.job_dedupe_key,
@@ -225,7 +239,9 @@ export class BrowserAutoSubmitService {
       });
     }
 
-    const targetUrl = validatePublicApplicationUrl(job.job_url ?? payload.job.job_url);
+    const targetUrl = validatePublicApplicationUrl(job.job_url ?? payload.job.job_url, {
+      allowLocalhost: this.deps.allowLocalhostApplicationUrls === true,
+    });
 
     try {
       const result = await this.executor.submit({ payload, job, student, targetUrl });

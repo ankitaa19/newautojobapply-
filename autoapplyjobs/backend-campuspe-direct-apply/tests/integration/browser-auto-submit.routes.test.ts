@@ -224,4 +224,133 @@ describe(`POST ${ROUTE}`, () => {
       failure_reason: 'request_cancelled',
     });
   });
+
+  it('replays confirmed submissions idempotently and never re-submits', async () => {
+    let calls = 0;
+    const harness = await harnessApp({
+      browserExecutor: {
+        submit: async () => {
+          calls += 1;
+          return {
+            status: 'submitted',
+            submitted: true,
+            confirmed: true,
+            external_application_id: 'ext-confirmed',
+          };
+        },
+      },
+    });
+
+    const first = await app!.inject(signedRequest(basePayload()));
+    expect(first.json()).toMatchObject({
+      status: 'submitted',
+      submitted: true,
+      confirmed: true,
+    });
+
+    const second = await app!.inject(signedRequest(basePayload()));
+    expect(second.json()).toMatchObject({
+      status: 'submitted',
+      submitted: true,
+      confirmed: true,
+      idempotent_replay: true,
+      external_application_id: 'ext-confirmed',
+    });
+    expect(calls).toBe(1);
+    await expect(
+      harness.deps.applicationService.getByApplicationKey('student-1:job-key-1'),
+    ).resolves.toMatchObject({
+      status: 'submitted',
+      submitted: true,
+      external_application_id: 'ext-confirmed',
+    });
+  });
+
+  it('retries a previous needs_review result with the improved executor', async () => {
+    let calls = 0;
+    const harness = await harnessApp({
+      browserExecutor: {
+        submit: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              status: 'needs_review',
+              submitted: false,
+              confirmed: false,
+              failure_reason: 'missing_required_answer',
+            };
+          }
+          return {
+            status: 'submitted',
+            submitted: true,
+            confirmed: true,
+            external_application_id: 'ext-retry',
+          };
+        },
+      },
+    });
+
+    const first = await app!.inject(signedRequest(basePayload()));
+    expect(first.json()).toMatchObject({
+      status: 'needs_review',
+      submitted: false,
+      failure_reason: 'missing_required_answer',
+    });
+
+    const second = await app!.inject(signedRequest(basePayload()));
+    expect(second.json()).toMatchObject({
+      status: 'submitted',
+      submitted: true,
+      confirmed: true,
+      external_application_id: 'ext-retry',
+    });
+    expect(calls).toBe(2);
+    await expect(
+      harness.deps.applicationService.getByApplicationKey('student-1:job-key-1'),
+    ).resolves.toMatchObject({
+      status: 'submitted',
+      submitted: true,
+    });
+  });
+
+  it('allows controlled retry of previous manual_action_required without duplicating confirmed rows', async () => {
+    let calls = 0;
+    await harnessApp({
+      browserExecutor: {
+        submit: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              status: 'manual_action_required',
+              submitted: false,
+              confirmed: false,
+              failure_reason: 'login_required',
+            };
+          }
+          return {
+            status: 'manual_action_required',
+            submitted: false,
+            confirmed: false,
+            failure_reason: 'login_required',
+          };
+        },
+      },
+    });
+
+    const first = await app!.inject(signedRequest(basePayload()));
+    expect(first.json()).toMatchObject({
+      status: 'manual_action_required',
+      failure_reason: 'login_required',
+    });
+
+    const second = await app!.inject(signedRequest(basePayload()));
+    expect(second.json()).toMatchObject({
+      status: 'manual_action_required',
+      failure_reason: 'login_required',
+      submitted: false,
+      confirmed: false,
+    });
+    expect(second.json().idempotent_replay).not.toBe(true);
+    expect(calls).toBe(2);
+  });
 });

@@ -48,6 +48,7 @@ export const browserAutoSubmitRequestSchema = z.object({
       github_url: nullableString,
       portfolio_url: nullableString,
       location: nullableString,
+      country: nullableString,
       address: nullableString,
       university: nullableString,
       degree: nullableString,
