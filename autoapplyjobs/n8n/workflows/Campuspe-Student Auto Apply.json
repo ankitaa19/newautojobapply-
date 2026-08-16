@@ -1,0 +1,2385 @@
+{
+  "name": "Campuspe-Student Auto Apply",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "campuspe/student-auto-apply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "18475e47-2875-45d8-8d0a-0b5a163aa50d",
+      "name": "Webhook - Auto Apply",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        102992,
+        8096
+      ],
+      "webhookId": "1c5d1152-65da-4a04-a40d-8d0f9819febe"
+    },
+    {
+      "parameters": {
+        "jsCode": "// SECTION 1 — Validate & normalize the incoming Auto Apply request.\n// Improves the original validation while keeping the SAME output field names\n// that downstream nodes rely on.\nconst root = ($input.first() && $input.first().json) || {};\nconst body = root.body || {};\n\nfunction num(v, def){ const n = Number(v); return Number.isFinite(n) ? n : def; }\n\n// student_id: trimmed string, reject empty / whitespace-only\nlet student_id = null;\nif (body.student_id !== undefined && body.student_id !== null) {\n  const s = String(body.student_id).trim();\n  student_id = s.length > 0 ? s : null;\n}\n\nconst auto_apply = body.auto_apply === true;\n\n// match_threshold: default 75, clamp 0..100\nlet match_threshold = (body.match_threshold === undefined || body.match_threshold === null) ? 75 : num(body.match_threshold, 75);\nmatch_threshold = Math.min(100, Math.max(0, match_threshold));\n\n// max_applications: default 20, clamp 1..50\nlet max_applications = (body.max_applications === undefined || body.max_applications === null) ? 20 : num(body.max_applications, 20);\nmax_applications = Math.min(50, Math.max(1, max_applications));\n\n// minimum_salary: finite number or null\nlet minimum_salary = null;\nif (body.minimum_salary !== undefined && body.minimum_salary !== null && body.minimum_salary !== '') {\n  const ms = Number(body.minimum_salary);\n  minimum_salary = Number.isFinite(ms) ? ms : null;\n}\n\n// remote_preference: normalize to any|remote|hybrid|onsite, unknown -> any\nconst ALLOWED_REMOTE = ['any', 'remote', 'hybrid', 'onsite'];\nlet remote_preference = String(body.remote_preference || 'any').toLowerCase().trim();\nif (!ALLOWED_REMOTE.includes(remote_preference)) remote_preference = 'any';\n\nconst request_id = body.request_id || ('req_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10));\n\nconst valid = Boolean(student_id) && auto_apply === true;\n\nreturn [{ json: {\n  valid,\n  request_id,\n  started_at: new Date().toISOString(),\n  student_id,\n  auto_apply,\n  match_threshold,\n  max_applications,\n  preferred_locations: Array.isArray(body.preferred_locations) ? body.preferred_locations : [],\n  employment_types: Array.isArray(body.employment_types) ? body.employment_types : [],\n  remote_preference,\n  minimum_salary,\n  // ===== TEST ONLY overrides — NEVER trust these in production =====\n  student_override: body.student || null,\n  jobs_override: Array.isArray(body.jobs) ? body.jobs : null,\n  allow_test_sample: body.allow_test_sample === true,\n  existing_application_keys: Array.isArray(body.existing_application_keys) ? body.existing_application_keys : [],\n  // ================================================================\n  raw_headers_present: Boolean(root.headers),\n  request_status: valid ? 'valid' : 'invalid_request'\n} }];\n"
+      },
+      "id": "c45b1f99-64c6-4900-83a6-ad03e9b72099",
+      "name": "Validate Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        103232,
+        8112
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "valid",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "46dbcc94-101d-4608-bd51-b0220427f421",
+      "name": "Request Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        103376,
+        8112
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SECTION 2 — Real backend request verification (HMAC-SHA256).\n// Verifies this webhook call genuinely came from the CampusPe backend and has\n// not been replayed or tampered with. Mirrors backend/src/security/hmac.ts\n// exactly: signing base = `${timestamp}.${requestId}.${rawBody}`,\n// HMAC-SHA256, hex-encoded, constant-time compare.\n//\n// CLOUD NOTE: n8n Cloud blocks $env in Code nodes (ExpressionError: access to\n// env vars denied) and this cannot be overridden on Cloud. The secret is read\n// from an n8n Variable instead ($vars), created via Settings > Variables\n// (Cloud Pro/Enterprise) and never stored in this workflow's JSON/export.\n// crypto is a Code node builtin and does not require any extra allow-list.\nconst crypto = require('crypto');\n\nconst c = $json;\nconst headers = ($('Webhook - Auto Apply').first().json.headers) || {};\n\nconst providedSignature = String(headers['x-campuspe-signature'] || '').trim().toLowerCase();\nconst timestamp = String(headers['x-campuspe-timestamp'] || '').trim();\nconst headerRequestId = String(headers['x-campuspe-request-id'] || '').trim();\n\nconst SECRET = $vars.N8N_AUTO_APPLY_SIGNING_SECRET;\nconst MAX_AGE_SECONDS = 300;\n\nfunction isTimestampFresh(ts, nowSeconds) {\n  const parsed = Number(ts);\n  if (!Number.isFinite(parsed)) return false;\n  const age = nowSeconds - parsed;\n  return age >= -MAX_AGE_SECONDS && age <= MAX_AGE_SECONDS;\n}\n\nlet auth_verified = false;\nlet auth_note = null;\n\nif (!SECRET) {\n  auth_note = 'N8N_AUTO_APPLY_SIGNING_SECRET is not configured on this n8n instance.';\n} else if (!providedSignature || !timestamp || !headerRequestId) {\n  auth_note = 'Missing signature, timestamp, or request id header.';\n} else if (headerRequestId !== String(c.request_id || '')) {\n  auth_note = 'x-campuspe-request-id header does not match the request body request_id.';\n} else if (!isTimestampFresh(timestamp, Math.floor(Date.now() / 1000))) {\n  auth_note = 'Signature timestamp is stale or invalid.';\n} else {\n  // Reconstruct the exact raw JSON body the backend signed. The backend signs\n  // JSON.stringify(payload) with a fixed key order; re-stringifying the\n  // already-parsed body reproduces identical bytes because JSON.parse /\n  // JSON.stringify preserve string-key insertion order in Node/V8. If this\n  // ever mismatches in production (e.g. due to a proxy reformatting the\n  // body), switch the Webhook node's \"Raw Body\" option on and sign the raw\n  // bytes directly instead of re-serializing here.\n  const bodyForSigning = ($('Webhook - Auto Apply').first().json.body) || {};\n  const rawBody = JSON.stringify(bodyForSigning);\n  const expected = crypto\n    .createHmac('sha256', SECRET)\n    .update(`${timestamp}.${headerRequestId}.${rawBody}`, 'utf8')\n    .digest('hex');\n\n  const a = Buffer.from(expected, 'utf8');\n  const b = Buffer.from(providedSignature, 'utf8');\n  auth_verified = a.length === b.length && crypto.timingSafeEqual(a, b);\n  if (!auth_verified) auth_note = 'Signature mismatch.';\n}\n\nconst auth_mode = 'hmac_sha256';\nconst auth_signature_present = Boolean(providedSignature);\n\nreturn [{ json: { ...c, auth_verified, auth_mode, auth_signature_present, auth_note } }];\n"
+      },
+      "id": "5a04189e-a822-405d-b097-8af3581a34c6",
+      "name": "Verify Backend Auth",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        103504,
+        7904
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM public.campuspe_students\nWHERE student_id = $1\nLIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ $json.student_id }}"
+        }
+      },
+      "id": "044a96e8-fb72-4686-8c0f-1de5f5fa3382",
+      "name": "Execute a SQL query",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        103712,
+        7936
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "yLyAnV1fDPmlZkCc",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const dbStudent = $input.first().json;\n\nconst request = $('Verify Backend Auth').first().json || {};\n\nfunction arr(v) {\n  if (Array.isArray(v)) return v;\n  if (v === null || v === undefined || v === '') return [];\n  if (typeof v === 'string') {\n    const s = v.trim();\n    if (s.startsWith('[')) {\n      try {\n        const p = JSON.parse(s);\n        return Array.isArray(p) ? p : [];\n      } catch (_) {}\n    }\n    return s.split(',').map(x => x.trim()).filter(Boolean);\n  }\n  return [];\n}\n\nfunction num(v) {\n  if (v === null || v === undefined || v === '') return null;\n  const n = Number(v);\n  return Number.isFinite(n) ? n : null;\n}\n\nfunction bool(v) {\n  return v === true || v === 1 || v === '1' || String(v).toLowerCase() === 'true';\n}\n\nconst studentFound = !!(dbStudent && dbStudent.student_id);\n\nlet student = null;\n\nif (studentFound) {\n  student = {\n    student_id: String(dbStudent.student_id),\n    full_name: dbStudent.full_name || null,\n    email: dbStudent.email || null,\n    whatsapp_number: dbStudent.whatsapp_number || null,\n    whatsapp_verified_at: dbStudent.whatsapp_verified_at || null,\n    whatsapp_opt_in: bool(dbStudent.whatsapp_opt_in),\n    resume_url: dbStudent.resume_url || null,\n    resume_text: dbStudent.resume_text || null,\n    current_city: dbStudent.current_city || null,\n    preferred_locations: arr(dbStudent.preferred_locations),\n    preferred_job_types: arr(dbStudent.preferred_job_types),\n    preferred_roles: arr(dbStudent.preferred_roles),\n    skills: arr(dbStudent.skills),\n    education: arr(dbStudent.education),\n    experience: arr(dbStudent.experience),\n    graduation_year: num(dbStudent.graduation_year),\n    experience_years: num(dbStudent.experience_years) ?? 0,\n    minimum_salary: num(dbStudent.minimum_salary),\n    work_authorization: dbStudent.work_authorization || null,\n    notice_period: dbStudent.notice_period || null,\n    salary_expectation: num(dbStudent.salary_expectation),\n    remote_preference: dbStudent.remote_preference || request.remote_preference || 'any',\n    auto_apply_enabled: bool(dbStudent.auto_apply_enabled)\n  };\n}\n\nlet gate_ok = true;\nlet gate_status = 'ok';\nlet gate_message = null;\n\nif (!studentFound || !student) {\n  gate_ok = false;\n  gate_status = 'student_not_found';\n  gate_message = 'Student profile not found.';\n} else if (student.auto_apply_enabled !== true) {\n  gate_ok = false;\n  gate_status = 'auto_apply_disabled';\n  gate_message = 'Auto Apply is disabled for this student.';\n} else {\n  const hasResumeText = typeof student.resume_text === 'string' && student.resume_text.trim().length > 0;\n  const hasSkills = Array.isArray(student.skills) && student.skills.length > 0;\n  const hasEducation = Array.isArray(student.education) && student.education.length > 0;\n  const hasExperience = Array.isArray(student.experience) && student.experience.length > 0;\n  const hasRoles = Array.isArray(student.preferred_roles) && student.preferred_roles.length > 0;\n  const structuredOk = hasSkills && (hasEducation || hasExperience || hasRoles);\n  const sufficient = hasResumeText || structuredOk;\n  if (!sufficient) {\n    gate_ok = false;\n    gate_status = 'resume_required';\n    gate_message = 'Please upload or complete your resume before using Auto Apply.';\n  }\n}\n\nreturn [{ json: { ...request, student, student_lookup_placeholder: false, student_source: 'postgres', gate_ok, gate_status, gate_message } }];"
+      },
+      "id": "aadecd9d-b277-46c8-9a04-9b3f6b08c1a5",
+      "name": "Prepare Student Profile",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        104144,
+        8144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "gateok",
+              "leftValue": "={{ $json.gate_ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "76b5afb5-13cb-4792-a970-82fa97144081",
+      "name": "Profile OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        104288,
+        8144
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  id,\n  dedupe_key,\n  company_name,\n  title,\n  description,\n  skills,\n  education,\n  experience_min,\n  experience_max,\n  salary_min,\n  salary_max,\n  location,\n  city,\n  state,\n  country,\n  remote_status,\n  employment_type,\n  category,\n  department,\n  campuspe_direct,\n  apply_supported,\n  requires_login,\n  requires_mfa,\n  has_captcha,\n  has_assessment,\n  screening_questions,\n  job_url,\n  source_platform,\n  source_job_id,\n  is_active,\n  expires_at\nFROM public.campuspe_jobs\nWHERE is_active = true\n  AND (expires_at IS NULL OR expires_at > now())\nORDER BY created_at DESC\nLIMIT 200;",
+        "options": {}
+      },
+      "id": "4cd74b13-b6f4-45de-8eeb-c89c93ad5642",
+      "name": "Get Active Jobs (Supabase)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        104448,
+        7984
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "yLyAnV1fDPmlZkCc",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const context = $('Prepare Student Profile').first().json;\n\nconst rows = $input.all().map(function(item) { return item.json; });\n\nconst now = Date.now();\n\nfunction toBool(v) { return v === true || v === 1 || v === '1' || String(v).toLowerCase() === 'true'; }\n\nfunction parseArray(v) {\n  if (Array.isArray(v)) return v;\n  if (v === null || v === undefined || v === '') return [];\n  if (typeof v === 'string') {\n    const s = v.trim();\n    if (s.startsWith('[')) {\n      try { const parsed = JSON.parse(s); return Array.isArray(parsed) ? parsed : []; } catch (_) {}\n    }\n    return s.split(',').map(function(x) { return x.trim(); }).filter(Boolean);\n  }\n  return [];\n}\n\nfunction nullableNumber(v) {\n  if (v === null || v === undefined || v === '') return null;\n  const n = Number(v);\n  return Number.isFinite(n) ? n : null;\n}\n\nconst jobs = rows.filter(function(job) {\n  if (!toBool(job.is_active)) return false;\n  if (job.expires_at) { const expiry = Date.parse(job.expires_at); if (Number.isFinite(expiry) && expiry < now) return false; }\n  if (!job.dedupe_key) return false;\n  if (!job.title) return false;\n  return true;\n}).map(function(job) {\n  return {\n    ...job,\n    source_job_id: job.source_job_id !== null && job.source_job_id !== undefined ? String(job.source_job_id) : null,\n    skills: parseArray(job.skills),\n    education: parseArray(job.education),\n    experience_min: nullableNumber(job.experience_min),\n    experience_max: nullableNumber(job.experience_max),\n    salary_min: nullableNumber(job.salary_min),\n    salary_max: nullableNumber(job.salary_max),\n    campuspe_direct: job.source_platform === 'CampusPe' && job.campuspe_direct === true,\n    apply_supported: job.apply_supported === true,\n    requires_login: job.requires_login === true,\n    has_captcha: job.has_captcha === true,\n    requires_mfa: job.requires_mfa === true,\n    has_assessment: job.has_assessment === true || job.requires_assessment === true,\n    screening_questions: parseArray(job.screening_questions)\n  };\n});\n\nreturn [{ json: { ...context, jobs, jobs_checked: jobs.length, jobs_source: 'campuspe_jobs' } }];"
+      },
+      "id": "b76208ac-7fc4-4a84-8949-baf2afaf472a",
+      "name": "Prepare Active Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        104656,
+        8000
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SECTION 5 — Relevance prefilters + deterministic match + threshold/sort/limit.\n// Deterministic only. Match quality is independent from apply capability.\nconst c = $input.first().json;\nconst student = c.student || {};\nlet jobs = Array.isArray(c.jobs) ? c.jobs.slice() : [];\n\nfunction low(x){ return (x === null || x === undefined) ? '' : String(x).toLowerCase().trim(); }\nfunction arr(x){ return Array.isArray(x) ? x.map(low).filter(Boolean) : []; }\nfunction uniq(a){ return Array.from(new Set(a.filter(Boolean))); }\nfunction n(v){ const x = Number(v); return Number.isFinite(x) ? x : null; }\nfunction bool(v){ return v === true || v === 1 || v === '1' || String(v).toLowerCase() === 'true'; }\n\nfunction tokens(x){ return low(x).split(/[^a-z0-9+#.]+/).filter(Boolean); }\nfunction canon(tok){\n  let s = low(tok);\n  if (!s) return '';\n  const map = {\n    'js':'javascript','javascript':'javascript','ecmascript':'javascript',\n    'node.js':'node','nodejs':'node','node':'node','node js':'node',\n    'react.js':'react','reactjs':'react','react':'react','react js':'react',\n    'postgres':'postgresql','postgresql':'postgresql','postgre':'postgresql',\n    'rest':'restapi','restapi':'restapi','rest api':'restapi','apis':'api','api':'api',\n    'html5':'html','html':'html','css3':'css','css':'css',\n    'typescript':'typescript','ts':'typescript',\n    'fullstack':'fullstack','full-stack':'fullstack','frontend':'frontend','front-end':'frontend','backend':'backend','back-end':'backend'\n  };\n  if (map[s]) return map[s];\n  s = s.replace(/\\.js$/,'').replace(/[\\s_-]+/g,'');\n  return map[s] || s;\n}\nfunction canonTokens(text){\n  const raw = tokens(text);\n  const out = [];\n  for (let i = 0; i < raw.length; i++) {\n    out.push(canon(raw[i]));\n    if (i + 1 < raw.length) out.push(canon(raw[i] + ' ' + raw[i + 1]));\n  }\n  return uniq(out);\n}\nfunction canonList(v){ return uniq(arr(v).flatMap(function(x){ return canonTokens(x); })); }\nfunction includesAny(text, words){ const s = low(text); return words.some(function(w){ return s.includes(w); }); }\n\nfunction normType(x){\n  const s = low(x).replace(/[\\s._-]+/g,'');\n  if (!s || s === 'unknown' || s === 'na' || s === 'notspecified' || s === 'other') return '';\n  if (s === 'fulltime' || s === 'permanent') return 'full_time';\n  if (s === 'parttime') return 'part_time';\n  if (s === 'internship' || s === 'intern') return 'internship';\n  if (s === 'contract' || s === 'contractor') return 'contract';\n  if (s === 'temporary' || s === 'temp') return 'temporary';\n  if (s === 'freelance' || s === 'freelancer') return 'freelance';\n  return s;\n}\nfunction normRemote(x){\n  const s = low(x).replace(/[\\s._-]+/g,'');\n  if (!s || s === 'unknown' || s === 'na') return '';\n  if (s === 'remote' || s === 'workfromhome' || s === 'wfh') return 'remote';\n  if (s === 'hybrid') return 'hybrid';\n  if (s === 'onsite' || s === 'office' || s === 'inoffice') return 'onsite';\n  return s;\n}\n\nconst prefLoc = arr((Array.isArray(c.preferred_locations) && c.preferred_locations.length) ? c.preferred_locations : student.preferred_locations);\nconst prefTypes = uniq(((Array.isArray(c.employment_types) && c.employment_types.length) ? c.employment_types : student.preferred_job_types || []).map(normType));\nconst prefRoles = arr(student.preferred_roles);\nconst studentSkills = canonList(student.skills);\nconst studentEdu = arr(student.education);\nconst studentExp = n(student.experience_years) ?? 0;\nconst gradYear = n(student.graduation_year);\nconst remotePref = normRemote(c.remote_preference || student.remote_preference || 'any') || 'any';\nlet threshold = n(c.match_threshold); if (threshold === null || threshold < 0 || threshold > 100) threshold = 75;\nlet maxApps = n(c.max_applications); if (maxApps === null) maxApps = 20; maxApps = Math.min(50, Math.max(1, Math.round(maxApps)));\n\nif (jobs.length === 0 && c.allow_test_sample === true) {\n  jobs = [{\n    id: 'TEST_AUTO_APPLY_MATCH_001', dedupe_key: 'TEST_AUTO_APPLY_MATCH_001', company_name: 'CampusPe Test',\n    title: 'Frontend Developer', description: 'Build React interfaces with JavaScript, HTML, CSS and REST APIs.',\n    skills: ['JavaScript','React','HTML','CSS','REST API'], education: [], experience_min: 0, experience_max: 1,\n    salary_min: null, salary_max: null, location: 'Bengaluru', city: 'Bengaluru', state: 'Karnataka', country: 'India',\n    remote_status: 'onsite', employment_type: 'full_time', category: 'software', department: 'engineering',\n    campuspe_direct: false, apply_supported: false, requires_login: false, requires_mfa: false, has_captcha: false,\n    has_assessment: false, screening_questions: [], job_url: 'https://example.test/jobs/frontend', source_platform: 'controlled_test',\n    source_job_id: 'TEST_AUTO_APPLY_MATCH_001', is_active: true, expires_at: null\n  }];\n}\n\nconst TECH_ROLE_TERMS = ['software','frontend','front end','backend','back end','full stack','fullstack','developer','engineer','javascript','react','node','web developer','programmer'];\nconst UNRELATED_ROLE_TERMS = ['account manager','account executive','sales','marketing','logistics','fund controller','finance','legal','hr','human resources','recruiter','content marketing','operations manager'];\nconst SENIORITY_BLOCKERS = ['senior','sr','staff','principal','lead','director','head','manager','architect','vp','chief'];\nconst ENTRY_SOFTENERS = ['junior','jr','graduate','fresher','entry level','entry-level','associate','trainee','intern','internship','new grad','campus'];\nconst US_ONLY = ['new york','san francisco','california','united states','usa','berlin','london','singapore','dubai','paris','tokyo'];\n\nfunction roleSignals(job){\n  const title = low(job.title);\n  const authorityText = [job.title, job.category, job.department].map(low).join(' ');\n  const description = [job.description, job.requirements].map(low).join(' ');\n  const titleTokens = new Set(canonTokens(title));\n  const authorityTokens = new Set(canonTokens(authorityText));\n  const roleTokens = new Set(canonList(prefRoles));\n  let titleOverlap = 0;\n  let authorityOverlap = 0;\n  for (const t of roleTokens) {\n    if (titleTokens.has(t)) titleOverlap++;\n    if (authorityTokens.has(t)) authorityOverlap++;\n  }\n  const titleSynonymHit = includesAny(title, TECH_ROLE_TERMS);\n  const authoritySynonymHit = includesAny(authorityText, TECH_ROLE_TERMS);\n  const descriptionTechOnly = includesAny(description, TECH_ROLE_TERMS) && !authoritySynonymHit && authorityOverlap === 0;\n  const unrelatedHit = includesAny(authorityText, UNRELATED_ROLE_TERMS) || (includesAny(description, UNRELATED_ROLE_TERMS) && !authoritySynonymHit && authorityOverlap === 0);\n  let score = 0;\n  if (roleTokens.size) {\n    const denom = Math.max(1, Math.min(3, roleTokens.size));\n    score = Math.max(titleOverlap / denom, authorityOverlap / denom * 0.85);\n  }\n  if (titleSynonymHit) score = Math.max(score, 0.85);\n  else if (authoritySynonymHit) score = Math.max(score, 0.7);\n  else if (descriptionTechOnly) score = Math.max(score, 0.25);\n  if (unrelatedHit) score = Math.min(score, 0.2);\n  score = Math.max(0, Math.min(1, score));\n  const technicalSignal = titleSynonymHit || authoritySynonymHit || descriptionTechOnly;\n  return { pass: score >= 0.55 && !unrelatedHit && (titleSynonymHit || authoritySynonymHit || authorityOverlap > 0), score, technicalSignal, unrelatedHit };\n}\nfunction expN(v){\n  const numeric = n(v);\n  if (numeric !== null) return numeric;\n  const s = low(v);\n  if (!s) return null;\n  const direct = s.match(/(?:^|[^0-9])(\\d+(?:\\.\\d+)?)\\s*(?:\\+|plus)?\\s*(?:years?|yrs?|yoe)(?:\\s+of)?(?:\\s+experience)?/);\n  if (direct) return Number(direct[1]);\n  const minimum = s.match(/(?:minimum(?:\\s+of)?|at\\s+least)\\s+(\\d+(?:\\.\\d+)?)/);\n  return minimum ? Number(minimum[1]) : null;\n}\nfunction yearRequirementPattern(minExp){\n  const years = String(minExp).replace(/\\.0$/, '');\n  return '(?:^|[^0-9])' + years + '\\\\s*(?:\\\\+|plus)?\\\\s*(?:years?|yrs?|yoe)(?:\\\\s+of)?(?:\\\\s+experience)?|' +\n    '(?:minimum(?:\\\\s+of)?|at\\\\s+least)\\\\s+' + years + '|' +\n    '(?:^|[^0-9])' + years + '\\\\s+or\\\\s+more\\\\s+(?:years?|yrs?)';\n}\nfunction mentionsExperienceYears(text, minExp){\n  if (!minExp || minExp < 1) return false;\n  return new RegExp(yearRequirementPattern(minExp)).test(low(text));\n}\nfunction hardExperienceText(text, minExp){\n  const s = low(text);\n  if (!minExp || minExp < 2 || !mentionsExperienceYears(s, minExp)) return false;\n  const yearPattern = yearRequirementPattern(minExp);\n  const hardPattern = '(?:required|requirement|requirements|must\\\\s+have|minimum|at\\\\s+least|mandatory|need|needs)';\n  return new RegExp(hardPattern + '[^.;\\\\n]{0,80}(?:' + yearPattern + ')|(?:' + yearPattern + ')[^.;\\\\n]{0,80}' + hardPattern).test(s);\n}\nfunction softExperienceText(text, minExp){\n  const s = low(text);\n  if (!minExp || minExp < 1 || !mentionsExperienceYears(s, minExp)) return false;\n  const yearPattern = yearRequirementPattern(minExp);\n  const softPattern = '(?:nice\\\\s+to\\\\s+have|preferred|preferably|bonus|optional|good\\\\s+to\\\\s+have|a\\\\s+plus|exposure\\\\s+to|familiarity\\\\s+with)';\n  return new RegExp(softPattern + '[^.;\\\\n]{0,80}(?:' + yearPattern + ')|(?:' + yearPattern + ')[^.;\\\\n]{0,80}' + softPattern).test(s);\n}\nfunction experienceSignals(job){\n  const minExp = expN(job.experience_min);\n  const text = [job.title, job.description, job.experience, job.requirements, job.experience_min].map(low).join(' ');\n  const title = low(job.title);\n  const seniorTitle = includesAny(title, SENIORITY_BLOCKERS);\n  const titleEntrySignal = includesAny(title, ENTRY_SOFTENERS);\n  const entrySignal = titleEntrySignal || includesAny(text, ENTRY_SOFTENERS);\n  const softExperience = softExperienceText(text, minExp);\n  const hardExperience = hardExperienceText(text, minExp);\n  if (seniorTitle && !titleEntrySignal) return { pass: false, score: 0, reason: 'seniority_mismatch' };\n  if (studentExp === 0) {\n    if (minExp === null) return { pass: true, score: entrySignal ? 95 : 80, reason: null };\n    if (minExp <= 0) return { pass: true, score: 100, reason: null };\n    if (minExp === 1 && entrySignal) return { pass: true, score: 85, reason: null };\n    if (minExp >= 2) {\n      if (entrySignal && softExperience && minExp <= 2 && !hardExperience) {\n        return { pass: true, score: 70, reason: null };\n      }\n      return { pass: false, score: 0, reason: 'experience_mismatch' };\n    }\n    return { pass: false, score: 0, reason: 'experience_mismatch' };\n  }\n  if (minExp !== null && minExp > studentExp) return { pass: false, score: 0, reason: 'experience_mismatch' };\n  if (minExp === null) return { pass: true, score: entrySignal ? 95 : 80, reason: null };\n  return { pass: true, score: 100, reason: null };\n}\nfunction employmentSignals(job){\n  const type = normType(job.employment_type);\n  if (!prefTypes.length || !type) return { pass: true, score: 80, reason: null };\n  if (prefTypes.includes(type)) return { pass: true, score: 100, reason: null };\n  if (type === 'contract' || type === 'freelance' || type === 'temporary') return { pass: false, score: 20, reason: 'employment_type_mismatch' };\n  return { pass: false, score: 40, reason: 'employment_type_mismatch' };\n}\nfunction locationSignals(job){\n  const remote = normRemote(job.remote_status);\n  const locText = [job.location, job.city, job.state, job.country].map(low).join(' ');\n  if (remote === 'remote') return { pass: true, score: 100, reason: null };\n  if (remotePref === 'remote' && remote === 'onsite') return { pass: false, score: 0, reason: 'remote_required_but_onsite' };\n  if (!prefLoc.length) return { pass: true, score: remote === 'hybrid' ? 85 : 75, reason: null };\n  const locMatch = prefLoc.some(function(p){ const lp = low(p); return lp && locText.includes(lp); });\n  if (locMatch) return { pass: true, score: 100, reason: null };\n  if (!locText) return { pass: true, score: remote === 'hybrid' ? 75 : 65, reason: null };\n  if (remote === 'onsite' && includesAny(locText, US_ONLY)) return { pass: false, score: 10, reason: 'onsite_location_mismatch' };\n  if (remote === 'hybrid') return { pass: true, score: 60, reason: null };\n  return { pass: false, score: 25, reason: 'location_mismatch' };\n}\nfunction skillSignals(job){\n  const textSkills = canonTokens([job.title, job.description, job.requirements, job.category, job.department].map(low).join(' '));\n  const jobSkills = uniq(canonList(job.skills).concat(textSkills));\n  const matched = studentSkills.filter(function(s){ return jobSkills.includes(s); });\n  const meaningful = matched.length >= 2 || (matched.length >= 1 && (jobSkills.includes('frontend') || jobSkills.includes('fullstack') || jobSkills.includes('software')));\n  const score = studentSkills.length ? Math.min(100, Math.round((matched.length / Math.min(studentSkills.length, 6)) * 100)) : 70;\n  return { pass: meaningful, score: Math.max(score, meaningful ? 65 : 20), matched, jobSkills };\n}\nfunction educationSignals(job){\n  const edu = arr(job.education);\n  if (!edu.length || !studentEdu.length) return { score: 80, weak: 'education_unknown' };\n  const match = edu.some(function(e){ return studentEdu.some(function(se){ return se.includes(e) || e.includes(se); }); });\n  return { score: match ? 100 : 65, weak: match ? null : 'education_weak' };\n}\nfunction selectedApplyMethod(job){\n  if (job.has_captcha === true) return 'manual_action';\n  if (job.requires_mfa === true) return 'manual_action';\n  if (job.requires_login === true) return 'manual_action';\n  if (job.has_assessment === true || job.requires_assessment === true) return 'manual_action';\n  if (job.campuspe_direct === true) return 'campuspe_direct';\n  if (job.apply_supported === true) return 'supported_ats';\n  if (job.job_url) return 'browser_auto_submit';\n  return 'needs_review';\n}\n\nconst counts = { jobs_checked: jobs.length, hard_rejected: 0, role_prefilter_pass: 0, experience_pass: 0, employment_type_pass: 0, location_pass: 0, skill_prefilter_pass: 0, detailed_scored: 0, above_threshold: 0, queued: 0 };\nconst results = [];\n\nfor (const job of jobs) {\n  const job_id = (job.id !== undefined && job.id !== null) ? job.id : (job.job_id || job.source_job_id || job.dedupe_key || null);\n  const role = roleSignals(job);\n  const exp = experienceSignals(job);\n  const emp = employmentSignals(job);\n  const loc = locationSignals(job);\n  const skill = skillSignals(job);\n  const edu = educationSignals(job);\n  const weak = [];\n  const rejection = [];\n\n  if (role.pass) counts.role_prefilter_pass++; else rejection.push(role.unrelatedHit ? 'role_unrelated' : 'role_relevance_low');\n  if (exp.pass) counts.experience_pass++; else rejection.push(exp.reason || 'experience_mismatch');\n  if (emp.pass) counts.employment_type_pass++; else rejection.push(emp.reason || 'employment_type_mismatch');\n  if (loc.pass) counts.location_pass++; else rejection.push(loc.reason || 'location_mismatch');\n  if (skill.pass) counts.skill_prefilter_pass++; else rejection.push('insufficient_technical_skill_signal');\n  if (edu.weak) weak.push(edu.weak);\n  if (!role.technicalSignal) weak.push('weak_technical_role_signal');\n  if (!skill.matched.length) weak.push('no_matched_skills');\n\n  const eligibility_pass = rejection.length === 0;\n  if (!eligibility_pass) counts.hard_rejected++;\n\n  let match_score = 0;\n  if (eligibility_pass) {\n    counts.detailed_scored++;\n    match_score = Math.round(\n      (role.score * 100 * 0.25) +\n      (skill.score * 0.30) +\n      (exp.score * 0.18) +\n      (emp.score * 0.10) +\n      (loc.score * 0.12) +\n      (edu.score * 0.05)\n    );\n  }\n  match_score = Math.max(0, Math.min(100, match_score));\n  const threshold_pass = eligibility_pass && match_score >= threshold;\n  if (threshold_pass) counts.above_threshold++;\n\n  results.push({\n    ...job,\n    job_id,\n    eligible: eligibility_pass,\n    eligibility_pass,\n    rejection_reason: rejection[0] || null,\n    rejection_reasons: rejection,\n    match_score,\n    threshold_pass,\n    role_score: Math.round(role.score * 100),\n    skill_score: skill.score,\n    experience_score: exp.score,\n    employment_type_score: emp.score,\n    location_score: loc.score,\n    education_score: edu.score,\n    matched_skills: skill.matched,\n    weak_signals: weak,\n    selected_apply_method: selectedApplyMethod(job)\n  });\n}\n\nlet kept = results.filter(function(r){ return r.eligibility_pass && r.threshold_pass; });\nkept.sort(function(a,b){ return b.match_score - a.match_score; });\nconst above_threshold = kept.length;\nkept = kept.slice(0, maxApps);\ncounts.above_threshold = above_threshold;\ncounts.queued = kept.length;\ncounts.eligible_jobs = counts.detailed_scored;\ncounts.rejected = counts.hard_rejected;\ncounts.max_applications = maxApps;\n\nconst top_scoring_debug = results\n  .slice()\n  .sort(function(a,b){ return b.match_score - a.match_score; })\n  .slice(0, 20)\n  .map(function(r){ return {\n    job_id: r.job_id,\n    company_name: r.company_name || null,\n    title: r.title || null,\n    match_score: r.match_score,\n    threshold_pass: r.threshold_pass,\n    eligibility_pass: r.eligibility_pass,\n    rejection_reason: r.rejection_reason,\n    role_score: r.role_score,\n    skill_score: r.skill_score,\n    experience_score: r.experience_score,\n    employment_type_score: r.employment_type_score,\n    location_score: r.location_score,\n    education_score: r.education_score,\n    matched_skills: r.matched_skills,\n    missing_or_weak_signals: r.weak_signals,\n    selected_apply_method: r.selected_apply_method\n  }; });\nconst rejected_debug = results.filter(function(r){ return !r.eligibility_pass; }).slice(0, 50).map(function(r){ return { job_id: r.job_id, company_name: r.company_name || null, title: r.title || null, rejection_reason: r.rejection_reason, rejection_reasons: r.rejection_reasons, match_score: r.match_score }; });\n\nreturn [{ json: { ...c, scored: kept, match_threshold_used: threshold, rejected_debug, top_scoring_debug, counts } }];"
+      },
+      "id": "303244b2-dce4-4f94-b8df-495e1f256e7c",
+      "name": "Build Auto Apply Queue (Placeholder)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        105040,
+        8048
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "hasjobs",
+              "leftValue": "={{ $json.scored.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "504cf7c2-ac88-4609-80aa-76cc3190e56c",
+      "name": "Has Queued Jobs?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        105264,
+        8048
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const c = $input.first().json;\nconst queue = Array.isArray(c.scored) ? c.scored : [];\n\nreturn queue.map(function (q) {\n  return {\n    json: {\n      ...q,\n\n      // Preserve Auto Apply request context\n      request_id: c.request_id,\n      started_at: c.started_at,\n      student_id: c.student_id,\n      student: c.student,\n      auto_apply: c.auto_apply,\n      max_applications: c.max_applications,\n      existing_application_keys: Array.isArray(c.existing_application_keys)\n        ? c.existing_application_keys\n        : []\n    }\n  };\n});"
+      },
+      "id": "7d091246-97e6-4892-af10-13001c6cdde0",
+      "name": "Expand Queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        105488,
+        7936
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SECTION 12 — Final summary over every saved application record.\nconst saved = $input.all().map(function(i){ return i.json; });\nconst q = $('Build Auto Apply Queue (Placeholder)').first().json;\nconst counts = q.counts || {};\n\nfunction n(v){ return Number.isFinite(Number(v)) ? Number(v) : 0; }\nfunction countBy(s){ return saved.filter(function(r){ return r.status === s; }).length; }\n\nconst submitted = countBy('submitted');\nconst manual_action_required = countBy('manual_action_required');\nconst needs_review = countBy('needs_review');\nconst failed = countBy('failed');\nconst already_applied = countBy('already_applied') + n(counts.already_applied);\nconst attempted = saved.filter(function(r){ return r.status !== 'already_applied'; }).length;\n\nconst summary = {\n  success: true,\n  completed_with_errors: failed > 0,\n  request_id: q.request_id,\n  student_id: q.student_id,\n  started_at: q.started_at || null,\n  finished_at: new Date().toISOString(),\n  jobs_checked: n(counts.jobs_checked),\n  eligible_jobs: n(counts.eligible_jobs),\n  above_threshold: n(counts.above_threshold),\n  queued: n(counts.queued),\n  attempted: attempted,\n  submitted: submitted,\n  manual_action_required: manual_action_required,\n  needs_review: needs_review,\n  failed: failed,\n  already_applied: already_applied,\n  applications: saved.map(function(r){ return {\n    company_name: r.company_name,\n    title: r.title,\n    match_score: r.match_score,\n    status: r.status,\n    application_method: r.application_method,\n    source_platform: r.source_platform,\n    external_application_id: r.external_application_id || null,\n    failure_reason: r.failure_reason || null\n  }; })\n};\nreturn [{ json: summary }];\n"
+      },
+      "id": "85498ed8-e634-4ef5-817a-7a454be1860a",
+      "name": "Aggregate Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107552,
+        7728
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// SECTION 7 — Route each queued job into ONE of five buckets.\n// SECURITY BLOCKERS (CAPTCHA, MFA, login, employer assessment/anti-bot) are checked\n// FIRST and always route to manual_action — they are NEVER bypassed.\n// apply_supported is trusted ONLY when a verified capability source set it upstream;\n// it is NEVER inferred from source_platform.\nconst j = $json;\nlet route = 'needs_review';\nlet route_detail = 'no_apply_path';\nif (j.has_captcha === true) { route = 'manual_action'; route_detail = 'captcha_or_antibot'; }\nelse if (j.requires_mfa === true) { route = 'manual_action'; route_detail = 'mfa_required'; }\nelse if (j.requires_login === true) { route = 'manual_action'; route_detail = 'login_required'; }\nelse if (j.has_assessment === true || j.requires_assessment === true) { route = 'manual_action'; route_detail = 'assessment_required'; }\nelse if (j.campuspe_direct === true) { route = 'campuspe_direct'; route_detail = 'campuspe_owned'; }\nelse if (j.apply_supported === true) { route = 'supported_ats'; route_detail = 'verified_ats_api'; }\nelse if (j.job_url) { route = 'browser_auto_submit'; route_detail = 'browser_executor'; }\nelse { route = 'needs_review'; route_detail = 'no_apply_path'; }\nreturn { json: { ...j, route, route_detail } };\n"
+      },
+      "id": "daa23457-d13c-49bf-a2d1-68978f3d56ef",
+      "name": "Determine Application Method",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        106224,
+        7840
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT EXISTS(\n  SELECT 1 FROM public.campuspe_applications\n  WHERE student_id = $1 AND job_dedupe_key = $2\n    AND status IN ('queued','submitted','applied','shortlisted','interview','selected')\n) AS already_applied;",
+        "options": {
+          "queryReplacement": "=={{ $json.student_id }},{{ $json.dedupe_key }}"
+        }
+      },
+      "id": "3debdf58-93a1-48ce-bcf3-9d314ba0364b",
+      "name": "Duplicate Check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        106240,
+        8032
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "yLyAnV1fDPmlZkCc",
+          "name": "Postgres account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Duplicate protection: Duplicate Check returned EXISTS(...) AS already_applied.\n// If the check errored (error output), $json lacks already_applied -> proceed but flag,\n// so a transient DB error does not block the whole run.\nconst ctx = $('Determine Application Method').item.json;\nconst r = $json || {};\nlet dup = false;\nlet dedup_check_ok = true;\nif (r.already_applied === true || r.already_applied === 't' || r.already_applied === 'true') dup = true;\nelse if (r.already_applied === false || r.already_applied === 'f' || r.already_applied === 'false') dup = false;\nelse { dedup_check_ok = false; }\nif (dup) return { json: { ...ctx, route: 'already_applied', route_detail: 'duplicate', dedup_check_ok } };\n// FAIL CLOSED: if the duplicate check could not be verified (DB error / unreadable result),\n// do NOT proceed to submission — route to needs_review to avoid duplicate submissions.\nif (!dedup_check_ok) return { json: { ...ctx, route: 'needs_review', route_detail: 'dedup_unverified', dedup_check_ok } };\nreturn { json: { ...ctx, dedup_check_ok } };\n"
+      },
+      "id": "a82d7361-daa4-4912-985f-3ca934bb271d",
+      "name": "Apply Dedup Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        106464,
+        8000
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "dup",
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "already_applied",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2c493da4-d2cf-418f-a5bd-3042c01a18d3",
+      "name": "Already Applied?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        106688,
+        8320
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json; const now = new Date().toISOString();\nreturn { json: { ...j, status: 'already_applied', submitted: false, application_method: 'none', external_application_id: null, failure_reason: null, submitted_at: null, updated_at: now } };\n"
+      },
+      "id": "76afeb3d-5a7f-43d8-b57f-1c0841f6ecea",
+      "name": "Mark Already Applied",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107584,
+        7456
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Single normalized schema for EVERY attempted job, across all paths.\nconst j = $json; const now = new Date().toISOString();\nreturn { json: {\n  application_key: j.application_key,\n  request_id: j.request_id,\n  student_id: j.student_id,\n  job_dedupe_key: j.job_dedupe_key,\n  company_name: j.company_name || null,\n  title: j.title || null,\n  job_url: j.job_url || null,\n  source_platform: j.source_platform || null,\n  match_score: (j.match_score === undefined ? null : j.match_score),\n  application_method: j.application_method || j.route || 'none',\n  status: j.status,\n  submitted: j.submitted === true,\n  external_application_id: j.external_application_id || null,\n  failure_reason: j.failure_reason || null,\n  created_at: j.created_at || now,\n  updated_at: now,\n  submitted_at: j.submitted_at || null\n} };\n"
+      },
+      "id": "dc63a403-027f-408f-8cf2-cda6e102e74c",
+      "name": "Normalize Application Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107808,
+        7984
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "campuspe_applications"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {
+            "submitted": false
+          },
+          "matchingColumns": [
+            "application_key"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "application_key",
+              "displayName": "application_key",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "request_id",
+              "displayName": "request_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "student_id",
+              "displayName": "student_id",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "job_dedupe_key",
+              "displayName": "job_dedupe_key",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "company_name",
+              "displayName": "company_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "title",
+              "displayName": "title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "job_url",
+              "displayName": "job_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "source_platform",
+              "displayName": "source_platform",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "match_score",
+              "displayName": "match_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "application_method",
+              "displayName": "application_method",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "submitted",
+              "displayName": "submitted",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "external_application_id",
+              "displayName": "external_application_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "failure_reason",
+              "displayName": "failure_reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": false,
+              "removed": false
+            },
+            {
+              "id": "submitted_at",
+              "displayName": "submitted_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "d4e46f13-9e93-4744-8e00-01130842b7bc",
+      "name": "Save Application Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        108032,
+        7984
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "yLyAnV1fDPmlZkCc",
+          "name": "Postgres account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Continue with the normalized record regardless of whether the DB write succeeded —\n// a persistence failure must NOT stop remaining queued jobs.\nreturn { json: $('Normalize Application Record').item.json };\n"
+      },
+      "id": "cd39309f-e660-4f79-91c4-c3e425165e1c",
+      "name": "After Save",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        108256,
+        7984
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "submitted",
+                    "id": "s-sub"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "submitted"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "manual_action_required",
+                    "id": "s-man"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "manual_action_required"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "needs_review",
+                    "id": "s-rev"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "needs_review"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "failed",
+                    "id": "s-fail"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "failed"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "already_applied"
+        }
+      },
+      "id": "14622876-34a9-4ed2-bc0e-453118842053",
+      "name": "Submission Successful?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        108480,
+        7936
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json;\nconst student = ($('Prepare Student Profile').first().json.student) || {};\nconst text = [\n  'Application submitted',\n  '',\n  'Your application for ' + (j.title || 'this role') + ' at ' + (j.company_name || 'the company') + ' was successfully submitted by CampusPe.',\n  '',\n  'You can track it anytime under Applications.'\n].join('\\n');\nconst request_body = {\n  type: 'application_submitted_whatsapp',\n  request_id: j.request_id,\n  student_id: j.student_id,\n  application_key: j.application_key,\n  recipient_phone: student.whatsapp_number || null,\n  message: text\n};\nreturn { json: { ...j, notification_status: 'submitted', notification_channel: 'whatsapp', notification_text: text, request_body } };\n"
+      },
+      "id": "7ebb2f5f-43a3-47f7-a139-98dc4db2319d",
+      "name": "Prep Submitted Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        108704,
+        7648
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 1
+      },
+      "id": "94d1eda6-a8df-45c4-8591-3080aeb89860",
+      "name": "Wait Between Applications",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        107120,
+        7936
+      ],
+      "webhookId": "d68fe2c0-ce8b-4c11-afda-7f46fb01b5cf"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "0f44e739-09ce-4fde-bf5b-cd67066d1af6",
+      "name": "Loop Over Jobs (Batch 1)",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        106000,
+        7824
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.CAMPUSPE_WHATSAPP_NOTIFY_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-campuspe-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-campuspe-request-id",
+              "value": "={{ $json.requestId }}"
+            },
+            {
+              "name": "x-campuspe-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "id": "d3c8677d-ed4b-4cc6-837f-2c82707b6d30",
+      "name": "Notify WhatsApp (Success)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        108928,
+        8128
+      ],
+      "webhookId": "3c090c28-f37c-47df-beb3-f13bcbe5e419",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json;\nconst text = 'CampusPe: Your application for ' + (j.title || 'a role') + ' at ' + (j.company_name || 'a company') + ' needs a manual step (' + (j.failure_reason || 'manual action') + ') before it can be submitted.';\nreturn { json: { ...j, notification_status: 'manual_action_required', notification_channel: 'none', notification_text: text } };\n"
+      },
+      "id": "c2455ad9-32a9-4239-ab2b-22b5e28fc901",
+      "name": "Prep Manual Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        108704,
+        7888
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json;\nconst text = 'CampusPe: Your application for ' + (j.title || 'a role') + ' at ' + (j.company_name || 'a company') + ' needs review (' + (j.failure_reason || 'needs_review') + ').';\nreturn { json: { ...j, notification_status: 'needs_review', notification_channel: 'none', notification_text: text } };\n"
+      },
+      "id": "b7a478aa-3361-4811-ae71-9cf1fd8c1cb5",
+      "name": "Prep Review Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        108704,
+        8080
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json;\nconst text = 'CampusPe: We could not submit your application for ' + (j.title || 'a role') + ' at ' + (j.company_name || 'a company') + ' (' + (j.failure_reason || 'failed') + '). No application was submitted.';\nreturn { json: { ...j, notification_status: 'failed', notification_channel: 'none', notification_text: text } };\n"
+      },
+      "id": "23e2726e-75d9-4fd1-86a5-8a599f37a9ec",
+      "name": "Prep Failed Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        108704,
+        8512
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json;\nconst text = 'CampusPe: You have already applied to ' + (j.title || 'this role') + ' at ' + (j.company_name || 'this company') + '. No duplicate application was created.';\nreturn { json: { ...j, notification_status: 'already_applied', notification_channel: 'none', notification_text: text } };\n"
+      },
+      "id": "0784bccc-1738-4567-a73c-ee364c1b649e",
+      "name": "Prep Already Applied Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        108704,
+        8704
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "campuspe_direct",
+                    "id": "r-cpe"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "campuspe_direct"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "supported_ats",
+                    "id": "r-ats"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "supported_ats"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "browser_auto_submit",
+                    "id": "r-br"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "browser_auto_submit"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "manual_action",
+                    "id": "r-man"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "manual_action"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "needs_review"
+        }
+      },
+      "id": "2d2b7847-99d8-4d0e-83c9-7ee58bb65f7f",
+      "name": "Route Application",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        106448,
+        7808
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json; const student = ($('Prepare Student Profile').first().json.student) || {};\nconst request_body = {\n  type: 'campuspe_direct',\n  application_key: j.application_key,\n  request_id: j.request_id,\n  student_id: j.student_id,\n  job_dedupe_key: j.job_dedupe_key,\n  job: { title: j.title, company_name: j.company_name, job_url: j.job_url, source_platform: j.source_platform, match_score: j.match_score },\n  student: { full_name: student.full_name || null, email: student.email || null, whatsapp_number: student.whatsapp_number || null, resume_url: student.resume_url || null },\n  policy: { bypass_captcha: false, bypass_login: false, bypass_mfa: false, bypass_assessment: false }\n};\nreturn { json: { ...j, application_method: 'campuspe_direct', request_body } };\n"
+      },
+      "id": "2d4abd47-7f59-417b-a61b-1ec1a123a70d",
+      "name": "CampusPe Build Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107072,
+        7648
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the exact signed request body the backend's\n// POST /internal/n8n/campuspe-direct-apply expects. Mirrors\n// backend/src/security/hmac.ts exactly: the HTTP body sent MUST be\n// byte-identical to the string that was signed, so we sign this exact\n// JSON.stringify output and send that same string as a raw body (never\n// let the HTTP node re-serialize the object). Same pattern as\n// \"Sign Callback Payload\".\n// CLOUD NOTE: secret comes from $vars (n8n Variable), not $env — see\n// \"Verify Backend Auth\" for why.\nconst crypto = require('crypto');\n\nconst j = $json;\nconst rawBody = JSON.stringify(j.request_body);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst requestId = j.request_body.request_id;\nconst SECRET = $vars.N8N_AUTO_APPLY_SIGNING_SECRET;\n\nconst signature = crypto\n  .createHmac('sha256', SECRET)\n  .update(`${timestamp}.${requestId}.${rawBody}`, 'utf8')\n  .digest('hex');\n\nreturn [{ json: { ...j, rawBody, timestamp, requestId, signature } }];\n"
+      },
+      "id": "21b7014f-5821-44bf-a873-f58374acfd82",
+      "name": "Sign CampusPe Direct Apply Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107232,
+        7472
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.CAMPUSPE_BACKEND_DIRECT_APPLY_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-campuspe-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-campuspe-request-id",
+              "value": "={{ $json.requestId }}"
+            },
+            {
+              "name": "x-campuspe-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "=application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "1d00eaa8-0118-4830-a040-78813ea6e68e",
+      "name": "CampusPe Direct Apply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        107360,
+        7648
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const ctx = $('CampusPe Build Request').item.json;\nconst r = $json || {};\nconst now = new Date().toISOString();\nfunction out(status, submitted, extId, reason){ return { json: { ...ctx, status: status, submitted: submitted, application_method: 'campuspe_direct', external_application_id: extId, failure_reason: reason, submitted_at: submitted ? now : null, updated_at: now } }; }\nif (r.statusCode === undefined && (r.error || r.message)) return out('failed', false, null, 'request_error');\nconst code = Number(r.statusCode);\nconst body = (r.body !== undefined && r.body !== null) ? r.body : r;\nconst confirmed = body && (body.submitted === true || body.status === 'submitted' || body.application_id || body.external_application_id || body.confirmed === true);\nif (Number.isFinite(code) && code >= 200 && code < 300 && confirmed) return out('submitted', true, body.application_id || body.external_application_id || null, null);\nreturn out('failed', false, null, 'not_confirmed');\n"
+      },
+      "id": "054041ed-ce30-4906-bcfe-6232f80c6515",
+      "name": "CampusPe Normalize Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107584,
+        7920
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json;\nconst student = ($('Prepare Student Profile').first().json.student) || {};\n\n// Capability is trusted ONLY because apply_supported was set by a verified source.\nconst request_body = {\n  type: 'supported_ats',\n  source_platform: j.source_platform,\n  source_job_id: j.source_job_id || null,\n  capability_verified: j.apply_supported === true,\n\n  application_key: j.application_key,\n  request_id: j.request_id,\n  student_id: j.student_id,\n  job_dedupe_key: j.job_dedupe_key,\n\n  job: {\n    title: j.title,\n    company_name: j.company_name,\n    job_url: j.job_url,\n    match_score: j.match_score,\n    screening_questions: j.screening_questions || []\n  },\n\n  student: {\n    full_name: student.full_name || null,\n    email: student.email || null,\n    whatsapp_number: student.whatsapp_number || null,\n    resume_url: student.resume_url || null\n  },\n\n  policy: {\n    bypass_captcha: false,\n    bypass_login: false,\n    bypass_mfa: false,\n    bypass_assessment: false\n  }\n};\n\nreturn {\n  json: {\n    ...j,\n    application_method: 'supported_ats',\n    request_body\n  }\n};"
+      },
+      "id": "13a9cfb5-ee5f-4254-9110-2b967a19e7d2",
+      "name": "ATS Build Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107136,
+        8128
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.CAMPUSPE_SUPPORTED_ATS_APPLY_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-campuspe-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-campuspe-request-id",
+              "value": "={{ $json.requestId }}"
+            },
+            {
+              "name": "x-campuspe-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "=application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "dc0e3b77-2bff-4de9-8e90-a21e5373bb66",
+      "name": "Supported ATS Apply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        107424,
+        8128
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Stage 2A: the Supported-ATS backend is the source of truth for outcome.\n// We surface exactly what it reports — never fabricate submitted=true from a\n// bare HTTP 2xx. Persisted status vocabulary (matches \"Submission Successful?\"\n// / Mark Already Applied / Needs Review / Manual Action Required elsewhere in\n// this workflow): submitted, already_applied, needs_review,\n// manual_action_required, failed.\nconst ctx = $('ATS Build Request').item.json;\nconst r = $json || {};\nconst now = new Date().toISOString();\nconst VALID_STATUSES = ['submitted', 'already_applied', 'needs_review', 'manual_action_required', 'failed'];\n\nfunction out(status, submitted, extId, reason) {\n  return { json: { ...ctx, status: status, submitted: submitted, application_method: 'supported_ats', external_application_id: extId, failure_reason: reason, submitted_at: submitted ? now : null, updated_at: now } };\n}\n\n// Transport-level failure (network error, timeout, no response at all).\nif (r.statusCode === undefined && (r.error || r.message)) return out('failed', false, null, 'request_error');\n\nconst code = Number(r.statusCode);\nconst body = (r.body !== undefined && r.body !== null) ? r.body : r;\n\nconst reportedStatus = (body && typeof body.status === 'string') ? body.status : null;\nconst externalId = (body && (body.external_application_id || body.application_id)) || null;\nconst backendReason = (body && (body.failure_reason || body.reason)) || null;\n\n// 2xx with a recognized backend-controlled status: trust it as-is. submitted=true\n// ONLY when the backend itself reports status === 'submitted'.\nif (Number.isFinite(code) && code >= 200 && code < 300 && reportedStatus && VALID_STATUSES.includes(reportedStatus)) {\n  const submitted = reportedStatus === 'submitted';\n  return out(reportedStatus, submitted, externalId, submitted ? null : backendReason);\n}\n\n// 2xx but the provider's status is missing or not part of our persisted vocabulary —\n// ambiguous, not a confirmed failure. Route to needs_review rather than guessing.\nif (Number.isFinite(code) && code >= 200 && code < 300) {\n  return out('needs_review', false, externalId, backendReason || 'unrecognized_provider_status');\n}\n\n// Non-2xx HTTP response — real failure. Preserve backend-supplied reason if given.\nreturn out('failed', false, null, backendReason || 'not_confirmed');\n"
+      },
+      "id": "32935821-6374-4a01-8e7c-56854b279019",
+      "name": "ATS Normalize Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107584,
+        8112
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const j = $json;\nconst student = ($('Prepare Student Profile').first().json.student) || {};\n\n// -------------------------\n// Normalize degree\n// -------------------------\nconst degree =\n  typeof student.degree === 'string' && student.degree.trim()\n    ? student.degree.trim()\n    : Array.isArray(student.education) && student.education.length > 0\n      ? String(student.education[0] || '').trim()\n      : 'Not specified';\n\n// -------------------------\n// Normalize experience\n// Backend requires a non-empty string\n// -------------------------\nconst experienceFromArray = Array.isArray(student.experience)\n  ? student.experience\n      .map((item) => {\n        if (typeof item === 'string') {\n          return item.trim();\n        }\n\n        if (item && typeof item === 'object') {\n          return [\n            item.title,\n            item.company,\n            item.duration\n          ]\n            .filter(Boolean)\n            .join(' - ');\n        }\n\n        return '';\n      })\n      .filter(Boolean)\n      .join('; ')\n  : '';\n\nconst experience =\n  typeof student.experience === 'string' && student.experience.trim()\n    ? student.experience.trim()\n    : experienceFromArray\n      ? experienceFromArray\n      : student.experience_years !== undefined &&\n          student.experience_years !== null\n        ? student.experience_years === 0\n          ? 'Fresher'\n          : `${student.experience_years} years`\n        : 'Fresher';\n\n// -------------------------\n// Country\n// Use saved value first.\n// India is fallback for current CampusPe test setup.\n// -------------------------\nconst country =\n  typeof student.country === 'string' && student.country.trim()\n    ? student.country.trim()\n    : 'India';\n\n// -------------------------\n// Canonical job identity\n// -------------------------\nconst job_dedupe_key =\n  j.job_dedupe_key ||\n  j.dedupe_key;\n\nconst application_key =\n  j.application_key ||\n  `${j.student_id}:${job_dedupe_key}`;\n\n// -------------------------\n// Answer bank\n// ONLY saved student data\n// + controlled country fallback\n// -------------------------\nconst answer_bank = {\n  full_name:\n    student.full_name || null,\n\n  email:\n    student.email || null,\n\n  whatsapp_number:\n    student.whatsapp_number ||\n    student.phone ||\n    null,\n\n  phone:\n    student.phone ||\n    student.whatsapp_number ||\n    null,\n\n  current_city:\n    student.current_city ||\n    student.location ||\n    null,\n\n  country,\n\n  address:\n    student.address || null,\n\n  linkedin:\n    student.linkedin_url ||\n    student.linkedin ||\n    null,\n\n  github:\n    student.github_url ||\n    student.github ||\n    null,\n\n  portfolio:\n    student.portfolio_url ||\n    student.portfolio ||\n    null,\n\n  university:\n    student.university ||\n    student.college ||\n    null,\n\n  degree,\n\n  graduation_year:\n    student.graduation_year === undefined\n      ? null\n      : student.graduation_year,\n\n  experience,\n\n  work_authorization:\n    student.work_authorization || null,\n\n  visa_sponsorship_required:\n    student.visa_sponsorship_required === undefined\n      ? null\n      : student.visa_sponsorship_required,\n\n  notice_period:\n    student.notice_period || null,\n\n  salary_expectation:\n    student.salary_expectation === undefined\n      ? null\n      : student.salary_expectation,\n\n  willing_to_relocate:\n    student.willing_to_relocate === undefined\n      ? null\n      : student.willing_to_relocate\n};\n\n// -------------------------\n// Browser request body\n// -------------------------\nconst request_body = {\n  type: 'browser_auto_submit',\n\n  application_key,\n  request_id: j.request_id,\n  student_id: j.student_id,\n  job_dedupe_key,\n\n  job: {\n    title: j.title,\n    company_name: j.company_name,\n    job_url: j.job_url,\n    source_platform: j.source_platform,\n    match_score: j.match_score,\n    screening_questions:\n      j.screening_questions || []\n  },\n\n  student: {\n    full_name:\n      student.full_name || null,\n\n    email:\n      student.email || null,\n\n    whatsapp_number:\n      student.whatsapp_number ||\n      student.phone ||\n      null,\n\n    resume_url:\n      student.resume_url || null,\n\n    linkedin_url:\n      student.linkedin_url ||\n      student.linkedin ||\n      null,\n\n    github_url:\n      student.github_url ||\n      student.github ||\n      null,\n\n    portfolio_url:\n      student.portfolio_url ||\n      student.portfolio ||\n      null,\n\n    location:\n      student.current_city ||\n      student.location ||\n      null,\n\n    address:\n      student.address || null,\n\n    university:\n      student.university ||\n      student.college ||\n      null,\n\n    degree,\n\n    graduation_year:\n      student.graduation_year === undefined\n        ? null\n        : student.graduation_year,\n\n    experience\n  },\n\n  resume_url:\n    student.resume_url || null,\n\n  answer_bank,\n\n  instructions: {\n    detect_form: true,\n    fill_from_answer_bank_only: true,\n    upload_resume: Boolean(student.resume_url),\n    submit: true,\n    detect_confirmation: true,\n\n    never_bypass: [\n      'captcha',\n      'mfa',\n      'login',\n      'assessment',\n      'antibot'\n    ],\n\n    on_blocker:\n      'return_manual_action',\n\n    on_missing_required_answer:\n      'return_needs_review'\n  },\n\n  policy: {\n    bypass_captcha: false,\n    bypass_login: false,\n    bypass_mfa: false,\n    bypass_assessment: false\n  }\n};\n\n// -------------------------\n// Return downstream payload\n// -------------------------\nreturn {\n  json: {\n    ...j,\n\n    application_key,\n    job_dedupe_key,\n\n    application_method:\n      'browser_auto_submit',\n\n    request_body\n  }\n};"
+      },
+      "id": "0444bb2f-d903-4e16-9689-24dee3c779db",
+      "name": "Browser Build Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107136,
+        8320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.CAMPUSPE_BROWSER_AUTO_SUBMIT_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-campuspe-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-campuspe-request-id",
+              "value": "={{ $json.requestId }}"
+            },
+            {
+              "name": "x-campuspe-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 120000
+        }
+      },
+      "id": "a76f5e40-92f0-4098-a87b-cd75f71859e1",
+      "name": "Browser Auto Submit",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        107264,
+        8096
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const ctx = $('Browser Build Request').item.json;\nconst r = $json || {};\nconst now = new Date().toISOString();\nfunction out(status, submitted, extId, reason){ return { json: { ...ctx, status: status, submitted: submitted, application_method: 'browser_auto_submit', external_application_id: extId, failure_reason: reason, submitted_at: submitted ? now : null, updated_at: now } }; }\nif (r.statusCode === undefined && (r.error || r.message)) return out('failed', false, null, 'request_error');\nconst code = Number(r.statusCode);\nconst body = (r.body !== undefined && r.body !== null) ? r.body : r;\nif (body && body.status === 'cancelled') return out('cancelled', false, null, body.failure_reason || 'request_cancelled');\n// Security blockers surfaced by the executor -> manual action. NEVER bypassed.\nif (body && body.blocked === true) return out('manual_action_required', false, null, 'blocked_' + (body.blocker || 'security'));\nif (body && body.status === 'manual_action_required') return out('manual_action_required', false, null, body.failure_reason || 'manual_action_required');\nif (body && (body.missing_required_answer === true || body.status === 'missing_required_answer' || body.status === 'needs_review')) return out('needs_review', false, null, body.failure_reason || 'missing_required_answer');\nif (body && body.status === 'already_applied') return out('already_applied', false, body.external_application_id || null, body.failure_reason || 'active_application_exists');\nconst confirmed = body && body.submitted === true && body.confirmed === true && body.status === 'submitted';\nif (Number.isFinite(code) && code >= 200 && code < 300 && confirmed) return out('submitted', true, body.external_application_id || body.application_id || null, null);\nif (body && body.status === 'failed') return out('failed', false, null, body.failure_reason || 'failed');\nreturn out('needs_review', false, null, body && body.failure_reason ? body.failure_reason : 'not_confirmed');\n"
+      },
+      "id": "b9130556-444f-46c7-90c6-0929b19baea0",
+      "name": "Browser Normalize Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107584,
+        8304
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Security blockers — never bypassed. Returns normalized manual_action_required.\nconst j = $json; const now = new Date().toISOString();\nconst reasonMap = {\n  captcha_or_antibot: 'CAPTCHA / anti-bot present — cannot be bypassed.',\n  mfa_required: 'MFA required — cannot be automated safely.',\n  login_required: 'Login/authentication required — cannot be automated safely.',\n  assessment_required: 'Employer assessment required — must be completed by the student.'\n};\nconst reason = reasonMap[j.route_detail] || 'Manual student action required.';\nreturn { json: { ...j, status: 'manual_action_required', submitted: false, application_method: 'manual', external_application_id: null, failure_reason: j.route_detail || 'manual_action', manual_action_reason: reason, submitted_at: null, updated_at: now } };\n"
+      },
+      "id": "f3a9c933-f0e6-48e4-a6a3-19b59ee27a4f",
+      "name": "Manual Action Required",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        106672,
+        7936
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Fallback — no usable apply path. Never fabricates success.\nconst j = $json; const now = new Date().toISOString();\nreturn { json: { ...j, status: 'needs_review', submitted: false, application_method: 'none', external_application_id: null, failure_reason: (j.route_detail === 'duplicate') ? 'duplicate' : 'no_apply_path', submitted_at: null, updated_at: now } };\n"
+      },
+      "id": "fdc8c914-1dc7-4de2-88a3-a08456f94ce6",
+      "name": "Needs Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        106672,
+        8128
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Terminal outcome: no jobs were queued (none eligible, none above\n// threshold, or all already applied). Not a failure. Sent via signed\n// callback since the webhook already responded with {accepted:true}.\nconst j = $json;\nconst counts = j.counts || {};\nfunction n(v){ return Number.isFinite(Number(v)) ? Number(v) : 0; }\nreturn [{ json: {\n  success: true,\n  completed_with_errors: false,\n  request_id: j.request_id,\n  student_id: j.student_id,\n  started_at: j.started_at || null,\n  finished_at: new Date().toISOString(),\n  jobs_checked: n(counts.jobs_checked),\n  eligible_jobs: n(counts.eligible_jobs),\n  above_threshold: n(counts.above_threshold),\n  queued: 0,\n  attempted: 0,\n  submitted: 0,\n  manual_action_required: 0,\n  needs_review: n(counts.invalid_dedupe_keys),\n  failed: 0,\n  already_applied: n(counts.already_applied),\n  applications: []\n} }];\n"
+      },
+      "id": "7a734c44-0d9f-43af-a5de-186b1d35a701",
+      "name": "Build No Jobs Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        105488,
+        8128
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Terminal outcome: student profile not ready for Auto Apply. The webhook\n// already responded with {accepted:true} earlier, so this result is sent to\n// the backend via the signed async callback instead of an HTTP response.\nconst j = $json;\nreturn [{ json: {\n  success: false,\n  completed_with_errors: false,\n  request_id: j.request_id,\n  student_id: j.student_id,\n  started_at: j.started_at || null,\n  finished_at: new Date().toISOString(),\n  failure_code: j.gate_status || 'profile_gate_failed',\n  jobs_checked: 0,\n  eligible_jobs: 0,\n  above_threshold: 0,\n  queued: 0,\n  attempted: 0,\n  submitted: 0,\n  manual_action_required: 0,\n  needs_review: 0,\n  failed: 0,\n  already_applied: 0,\n  applications: []\n} }];\n"
+      },
+      "id": "ce654950-1c8e-48cf-97c3-1df8e8d562b8",
+      "name": "Build Profile Gate Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        104592,
+        8240
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"success\": false, \"status\": \"invalid_request\", \"message\": \"Invalid Auto Apply request\", \"request_id\": $json.request_id } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "50f150ce-55ba-4e2c-9e72-06c674e5da5e",
+      "name": "Respond - Invalid Request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        103680,
+        8208
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.wabb.in/api/v1/webhook/subscriber/get_by_phone/",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        109024,
+        7680
+      ],
+      "id": "e9981d31-7924-42dc-9255-b61c428ce549",
+      "name": "WABB - Find Subscriber",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.wabb.in/api/v1/webhook/subscriber/send_message/",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "type",
+              "value": "text"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        109248,
+        7680
+      ],
+      "id": "2232ca0c-0c84-4536-a8b1-1ddeb5978603",
+      "name": "WABB - Send Message",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "authok",
+              "leftValue": "={{ $json.auth_verified }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "edf1ed4a-5a8c-409e-a852-f8d3e8a5e81f",
+      "name": "Auth Verified?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        103632,
+        7904
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"success\": false, \"status\": \"auth_rejected\", \"message\": $json.auth_note || 'Backend request signature verification failed.', \"request_id\": $json.request_id } }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "1951cb08-b908-44c1-9592-1a65d4788799",
+      "name": "Respond - Auth Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        103632,
+        8048
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"accepted\": true, \"request_id\": $json.request_id } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "7199f87c-5e42-49fa-94f1-953338199479",
+      "name": "Respond - Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        103760,
+        7776
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the exact signed callback body the backend's\n// POST /internal/n8n/auto-apply/result expects. Mirrors\n// backend/src/clients/n8n.client.ts + backend/src/security/hmac.ts exactly:\n// the HTTP body sent MUST be byte-identical to the string that was signed,\n// so we sign this exact JSON.stringify output and send that same string\n// as a raw body (never let the HTTP node re-serialize the object).\n// CLOUD NOTE: secret comes from $vars (n8n Variable), not $env — see\n// \"Verify Backend Auth\" for why.\nconst crypto = require('crypto');\n\nconst result = $json;\nconst rawBody = JSON.stringify(result);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst requestId = result.request_id;\nconst SECRET = $vars.N8N_AUTO_APPLY_SIGNING_SECRET;\n\nconst signature = crypto\n  .createHmac('sha256', SECRET)\n  .update(`${timestamp}.${requestId}.${rawBody}`, 'utf8')\n  .digest('hex');\n\nreturn [{ json: { rawBody, timestamp, requestId, signature } }];\n"
+      },
+      "id": "caaf38f2-e848-46b9-bf01-e66185a30173",
+      "name": "Sign Callback Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107392,
+        7968
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.CAMPUSPE_BACKEND_CALLBACK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-campuspe-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-campuspe-request-id",
+              "value": "={{ $json.requestId }}"
+            },
+            {
+              "name": "x-campuspe-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "=application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "64d46dd7-53a1-47e3-b757-f29e246b3a4a",
+      "name": "Send Callback To Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        107760,
+        7856
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Build the exact signed request body the Supported-ATS apply endpoint\n// expects. Mirrors backend/src/security/hmac.ts exactly: the HTTP body sent\n// MUST be byte-identical to the string that was signed, so we sign this\n// exact JSON.stringify output and send that same string as a raw body\n// (never let the HTTP node re-serialize the object). Same pattern as\n// \"Sign CampusPe Direct Apply Request\".\n// CLOUD NOTE: secret comes from $vars (n8n Variable), not $env — see\n// \"Verify Backend Auth\" for why.\nconst crypto = require('crypto');\n\nconst j = $json;\nconst rawBody = JSON.stringify(j.request_body);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst requestId = j.request_body.request_id;\nconst SECRET = $vars.N8N_AUTO_APPLY_SIGNING_SECRET;\n\nconst signature = crypto\n  .createHmac('sha256', SECRET)\n  .update(`${timestamp}.${requestId}.${rawBody}`, 'utf8')\n  .digest('hex');\n\nreturn [{ json: { ...j, rawBody, timestamp, requestId, signature } }];\n"
+      },
+      "id": "68d054c0-706d-452b-87d9-5929f7275296",
+      "name": "Sign Supported ATS Apply Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        107296,
+        7904
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sign the lightweight request-state check before each application attempt.\n// Cancellation means: do not start additional applications. It does not undo\n// applications already submitted by earlier iterations.\nconst crypto = require('crypto');\n\nconst j = $json;\nconst request_body = { request_id: j.request_id, student_id: j.student_id };\nconst rawBody = JSON.stringify(request_body);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst requestId = request_body.request_id;\nconst SECRET = $vars.N8N_AUTO_APPLY_SIGNING_SECRET;\n\nconst signature = crypto\n  .createHmac('sha256', SECRET)\n  .update(`${timestamp}.${requestId}.${rawBody}`, 'utf8')\n  .digest('hex');\n\nreturn [{ json: { ...j, request_state_body: request_body, rawBody, timestamp, requestId, signature } }];\n"
+      },
+      "id": "c74ceea8-8136-4f97-9d0a-1010f1d5409c",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        102736,
+        6112
+      ],
+      "name": "Sign Request State Check"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.CAMPUSPE_BACKEND_REQUEST_STATE_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-campuspe-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-campuspe-request-id",
+              "value": "={{ $json.requestId }}"
+            },
+            {
+              "name": "x-campuspe-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "=application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "6f6eda26-aafe-4290-b97a-a7b80aeae459",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        102960,
+        6112
+      ],
+      "name": "Check Request Still Active",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const ctx = $('Sign Request State Check').item.json;\nconst r = $json || {};\nconst code = Number(r.statusCode);\nconst body = (r.body !== undefined && r.body !== null) ? r.body : r;\nconst active = Number.isFinite(code) && code >= 200 && code < 300 && body && body.active === true && body.cancelled !== true;\nconst request_status = body && body.status ? String(body.status) : null;\nconst request_cancelled = body && body.cancelled === true;\nconst request_state_reason = active ? 'active' : (request_cancelled ? 'cancelled' : 'request_state_inactive_or_unverified');\nreturn { json: { ...ctx, request_state: body || null, request_status, request_still_active: active, request_cancelled, route_detail: active ? ctx.route_detail : request_state_reason } };\n"
+      },
+      "id": "550fe290-aeb7-4a02-a660-d0cd498be4e3",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        103184,
+        6112
+      ],
+      "name": "Apply Request State Decision"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "active",
+              "leftValue": "={{ $json.request_still_active }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "8bdc06c6-929a-4067-b9bf-1e6ef9852f92",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        103408,
+        6112
+      ],
+      "name": "Request Still Active?"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sign the exact raw browser auto-submit body before sending it to the backend.\nconst crypto = require('crypto');\nconst j = $json;\nconst rawBody = JSON.stringify(j.request_body);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst requestId = j.request_body.request_id;\nconst SECRET = $vars.N8N_AUTO_APPLY_SIGNING_SECRET;\nconst signature = crypto\n  .createHmac('sha256', SECRET)\n  .update(`${timestamp}.${requestId}.${rawBody}`, 'utf8')\n  .digest('hex');\nreturn [{ json: { ...j, rawBody, timestamp, requestId, signature } }];\n"
+      },
+      "id": "6ffd273c-8030-4e59-accc-323c322c989a",
+      "name": "Sign Browser Auto Submit Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        100864,
+        2768
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sign the exact notification body. Notification failure must not change application status.\nconst crypto = require('crypto');\nconst j = $json;\nconst rawBody = JSON.stringify(j.request_body);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst requestId = j.request_body.request_id;\nconst SECRET = $vars.N8N_AUTO_APPLY_SIGNING_SECRET;\nconst signature = crypto\n  .createHmac('sha256', SECRET)\n  .update(`${timestamp}.${requestId}.${rawBody}`, 'utf8')\n  .digest('hex');\nreturn [{ json: { ...j, rawBody, timestamp, requestId, signature } }];\n"
+      },
+      "id": "9e454dd7-6cc9-4a25-8067-07857df3a2e5",
+      "name": "Sign Submitted WhatsApp Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        99952,
+        3312
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook - Auto Apply": {
+      "main": [
+        [
+          {
+            "node": "Validate Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Request": {
+      "main": [
+        [
+          {
+            "node": "Request Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Valid?": {
+      "main": [
+        [
+          {
+            "node": "Verify Backend Auth",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - Invalid Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute a SQL query": {
+      "main": [
+        [
+          {
+            "node": "Prepare Student Profile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Student Profile": {
+      "main": [
+        [
+          {
+            "node": "Profile OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Profile OK?": {
+      "main": [
+        [
+          {
+            "node": "Get Active Jobs (Supabase)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Profile Gate Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Active Jobs": {
+      "main": [
+        [
+          {
+            "node": "Build Auto Apply Queue (Placeholder)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Auto Apply Queue (Placeholder)": {
+      "main": [
+        [
+          {
+            "node": "Has Queued Jobs?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Queued Jobs?": {
+      "main": [
+        [
+          {
+            "node": "Expand Queue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build No Jobs Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expand Queue": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs (Batch 1)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Results": {
+      "main": [
+        [
+          {
+            "node": "Sign Callback Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Determine Application Method": {
+      "main": [
+        [
+          {
+            "node": "Duplicate Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate Check": {
+      "main": [
+        [
+          {
+            "node": "Apply Dedup Decision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Apply Dedup Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Dedup Decision": {
+      "main": [
+        [
+          {
+            "node": "Already Applied?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already Applied?": {
+      "main": [
+        [
+          {
+            "node": "Mark Already Applied",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route Application",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Already Applied": {
+      "main": [
+        [
+          {
+            "node": "Normalize Application Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Application Record": {
+      "main": [
+        [
+          {
+            "node": "Save Application Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Application Result": {
+      "main": [
+        [
+          {
+            "node": "After Save",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "After Save",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "After Save": {
+      "main": [
+        [
+          {
+            "node": "Submission Successful?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Submission Successful?": {
+      "main": [
+        [
+          {
+            "node": "Prep Submitted Notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prep Manual Message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prep Review Message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prep Failed Message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prep Already Applied Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Submitted Notification": {
+      "main": [
+        [
+          {
+            "node": "Wait Between Applications",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sign Submitted WhatsApp Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Between Applications": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Jobs (Batch 1)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Jobs (Batch 1)": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Results",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign Request State Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Manual Message": {
+      "main": [
+        [
+          {
+            "node": "Wait Between Applications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Review Message": {
+      "main": [
+        [
+          {
+            "node": "Wait Between Applications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Failed Message": {
+      "main": [
+        [
+          {
+            "node": "Wait Between Applications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Already Applied Message": {
+      "main": [
+        [
+          {
+            "node": "Wait Between Applications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Application": {
+      "main": [
+        [
+          {
+            "node": "CampusPe Build Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "ATS Build Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Browser Build Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manual Action Required",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Needs Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CampusPe Build Request": {
+      "main": [
+        [
+          {
+            "node": "Sign CampusPe Direct Apply Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CampusPe Direct Apply": {
+      "main": [
+        [
+          {
+            "node": "CampusPe Normalize Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "CampusPe Normalize Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CampusPe Normalize Result": {
+      "main": [
+        [
+          {
+            "node": "Normalize Application Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ATS Build Request": {
+      "main": [
+        [
+          {
+            "node": "Sign Supported ATS Apply Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supported ATS Apply": {
+      "main": [
+        [
+          {
+            "node": "ATS Normalize Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "ATS Normalize Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ATS Normalize Result": {
+      "main": [
+        [
+          {
+            "node": "Normalize Application Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Browser Build Request": {
+      "main": [
+        [
+          {
+            "node": "Sign Browser Auto Submit Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Browser Auto Submit": {
+      "main": [
+        [
+          {
+            "node": "Browser Normalize Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Browser Normalize Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Browser Normalize Result": {
+      "main": [
+        [
+          {
+            "node": "Normalize Application Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Action Required": {
+      "main": [
+        [
+          {
+            "node": "Normalize Application Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Review": {
+      "main": [
+        [
+          {
+            "node": "Normalize Application Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Backend Auth": {
+      "main": [
+        [
+          {
+            "node": "Auth Verified?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auth Verified?": {
+      "main": [
+        [
+          {
+            "node": "Respond - Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - Auth Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond - Accepted": {
+      "main": [
+        [
+          {
+            "node": "Execute a SQL query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Profile Gate Result": {
+      "main": [
+        [
+          {
+            "node": "Sign Callback Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build No Jobs Result": {
+      "main": [
+        [
+          {
+            "node": "Sign Callback Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Callback Payload": {
+      "main": [
+        [
+          {
+            "node": "Send Callback To Backend",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Active Jobs (Supabase)": {
+      "main": [
+        [
+          {
+            "node": "Prepare Active Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign CampusPe Direct Apply Request": {
+      "main": [
+        [
+          {
+            "node": "CampusPe Direct Apply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Supported ATS Apply Request": {
+      "main": [
+        [
+          {
+            "node": "Supported ATS Apply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Request State Check": {
+      "main": [
+        [
+          {
+            "node": "Check Request Still Active",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Request Still Active": {
+      "main": [
+        [
+          {
+            "node": "Apply Request State Decision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Apply Request State Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Request State Decision": {
+      "main": [
+        [
+          {
+            "node": "Request Still Active?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Still Active?": {
+      "main": [
+        [
+          {
+            "node": "Determine Application Method",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Loop Over Jobs (Batch 1)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Browser Auto Submit Request": {
+      "main": [
+        [
+          {
+            "node": "Browser Auto Submit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Submitted WhatsApp Notification": {
+      "main": [
+        [
+          {
+            "node": "Notify WhatsApp (Success)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "22415ed7-fddf-458b-8057-3d18bba17aa5",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "7d5b436e06bd78faee7a4b1d49d246c037b15e2645d5279e2a06aa65fce03561"
+  },
+  "nodeGroups": [],
+  "id": "vstj5gxutZ5ILCRP",
+  "tags": []
+}

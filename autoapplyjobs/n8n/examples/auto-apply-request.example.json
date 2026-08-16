@@ -1,0 +1,11 @@
+{
+  "student_id": "<student id from backend>",
+  "auto_apply": true,
+  "match_threshold": 75,
+  "max_applications": 20,
+  "preferred_locations": ["Bengaluru"],
+  "employment_types": ["full_time"],
+  "remote_preference": "any",
+  "minimum_salary": null,
+  "request_id": "<backend request uuid>"
+}

@@ -1,0 +1,19 @@
+{
+  "success": true,
+  "completed_with_errors": false,
+  "request_id": "<backend request uuid>",
+  "student_id": "<student id>",
+  "started_at": "<ISO timestamp>",
+  "finished_at": "<ISO timestamp>",
+  "jobs_checked": 0,
+  "eligible_jobs": 0,
+  "above_threshold": 0,
+  "queued": 0,
+  "attempted": 0,
+  "submitted": 0,
+  "manual_action_required": 0,
+  "needs_review": 0,
+  "failed": 0,
+  "already_applied": 0,
+  "applications": []
+}

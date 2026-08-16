@@ -1,0 +1,22 @@
+{
+  "dedupe_key": "<source_platform>:<source_job_id_or_hash>",
+  "company_name": "<company name or null>",
+  "title": "<job title or null>",
+  "job_url": "<https://source/job or null>",
+  "location": "<raw location string or null>",
+  "city": null,
+  "state": null,
+  "country": null,
+  "remote_status": null,
+  "employment_type": null,
+  "salary_min": null,
+  "salary_max": null,
+  "currency": null,
+  "salary_period": null,
+  "skills": [],
+  "source_platform": "<source platform>",
+  "source_job_id": "<source job id or null>",
+  "raw_payload": {
+    "source": "trim or omit from student-facing APIs"
+  }
+}
