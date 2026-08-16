@@ -915,6 +915,7 @@ export interface TestHarnessOptions {
   failApplicationUpsert?: boolean;
   supportedAtsAdapters?: SupportedAtsAdapter[];
   browserExecutor?: BrowserExecutor;
+  allowLocalhostApplicationUrls?: boolean;
   whatsAppClient?: WhatsAppClient;
   authAccounts?: FakeAuthAccountProvider;
   authChallenges?: InMemoryAuthChallengeRepository;
@@ -1055,6 +1056,7 @@ export function createHarness(options: TestHarnessOptions = {}): TestHarness {
         applicationService,
         requests: requestRepository,
         clock: fixedClock,
+        allowLocalhostApplicationUrls: options.allowLocalhostApplicationUrls === true,
       },
       options.browserExecutor ?? {
         submit: async () => ({

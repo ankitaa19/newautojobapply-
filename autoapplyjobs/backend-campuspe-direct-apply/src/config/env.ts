@@ -62,6 +62,7 @@ const envSchema = z
     BROWSER_AUTO_SUBMIT_DRY_RUN: booleanish.default('true'),
     BROWSER_AUTO_SUBMIT_CHROME_EXECUTABLE_PATH: z.string().trim().min(1).optional(),
     BROWSER_AUTO_SUBMIT_TIMEOUT_MS: z.coerce.number().int().min(5_000).max(180_000).default(60_000),
+    BROWSER_AUTO_SUBMIT_ALLOW_LOCALHOST: booleanish.default('false'),
 
     WHATSAPP_NOTIFICATIONS_ENABLED: booleanish.default('false'),
     WABB_BASE_URL: z.string().url().default('https://api.wabb.in'),
