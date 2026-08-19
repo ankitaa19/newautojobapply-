@@ -17,9 +17,39 @@ const CHROME =
       ? '/usr/bin/google-chrome'
       : '/usr/local/bin/google-chrome');
 
-function applicationFormHtml(options: {
+const FORM_SUBMIT_HELPER = `
+function bindApplicationForm(root, confirm) {
+  var form = (root || document).querySelector('#application-form');
+  if (!form) return;
+  form.addEventListener('submit', function(event) {
+    event.preventDefault();
+    var missing = [];
+    form.querySelectorAll('[required]').forEach(function(el) {
+      if (el.type === 'file') {
+        if (!el.files || !el.files.length) missing.push(el.name);
+      } else if (!String(el.value || '').trim()) {
+        missing.push(el.name || el.id);
+      }
+    });
+    if (missing.length) {
+      var alert = document.createElement('div');
+      alert.setAttribute('role', 'alert');
+      alert.className = 'validation-error';
+      alert.textContent = 'Missing: ' + missing.join(', ');
+      document.body.prepend(alert);
+      return;
+    }
+    if (confirm === false) {
+      document.body.innerHTML = '<p>Processing...</p>';
+      return;
+    }
+    window.location.href = '/thanks?application_id=APP-E2E';
+  });
+}
+`;
+
+function applicationFormMarkup(options: {
   includeCustom?: boolean;
-  confirm?: boolean;
   extraRequired?: boolean;
 }): string {
   const custom = options.includeCustom
@@ -30,12 +60,8 @@ function applicationFormHtml(options: {
     ? `<label for="hobby">What is your hobby?</label>
        <input id="hobby" name="hobby" required />`
     : '';
-  const confirmScript = options.confirm === false
-    ? `document.body.innerHTML = '<p>Processing...</p>';`
-    : `window.location.href = '/thanks?application_id=APP-E2E';`;
 
-  return `<!doctype html><html><body>
-    <form id="application-form" class="ashby-application-form">
+  return `<form id="application-form" class="ashby-application-form">
       <label for="first">First Name</label>
       <input id="first" name="first_name" required />
       <label for="last">Last Name</label>
@@ -52,27 +78,44 @@ function applicationFormHtml(options: {
       ${custom}
       ${extra}
       <button type="submit">Submit Application</button>
-    </form>
+    </form>`;
+}
+
+function applicationFormPage(options: {
+  includeCustom?: boolean;
+  confirm?: boolean;
+  extraRequired?: boolean;
+}): string {
+  return `<!doctype html><html><body>
+    ${applicationFormMarkup(options)}
     <script>
-      document.getElementById('application-form').addEventListener('submit', (event) => {
-        event.preventDefault();
-        const missing = [];
-        for (const el of event.target.querySelectorAll('[required]')) {
-          if (el.type === 'file') {
-            if (!el.files || !el.files.length) missing.push(el.name);
-          } else if (!String(el.value || '').trim()) {
-            missing.push(el.name || el.id);
-          }
-        }
-        if (missing.length) {
-          const alert = document.createElement('div');
-          alert.setAttribute('role', 'alert');
-          alert.className = 'validation-error';
-          alert.textContent = 'Missing: ' + missing.join(', ');
-          document.body.prepend(alert);
-          return;
-        }
-        ${confirmScript}
+      ${FORM_SUBMIT_HELPER}
+      bindApplicationForm(document, ${options.confirm === false ? 'false' : 'true'});
+    </script>
+  </body></html>`;
+}
+
+function applyThenMountPage(options: {
+  includeCustom?: boolean;
+  confirm?: boolean;
+  extraRequired?: boolean;
+  heading?: string;
+  extraNav?: string;
+}): string {
+  const markup = applicationFormMarkup(options);
+  return `<!doctype html><html><body>
+    <h1>${options.heading ?? 'Job detail'}</h1>
+    <p>Job description only. This is not an application form.</p>
+    ${options.extraNav ?? ''}
+    <button id="apply" type="button">Apply</button>
+    <div id="mount"></div>
+    <script>
+      ${FORM_SUBMIT_HELPER}
+      document.getElementById('apply').addEventListener('click', function() {
+        document.getElementById('mount').innerHTML = ${JSON.stringify(markup)};
+        bindApplicationForm(document.getElementById('mount'), ${
+          options.confirm === false ? 'false' : 'true'
+        });
       });
     </script>
   </body></html>`;
@@ -173,37 +216,22 @@ describe('PlaywrightBrowserExecutor ATS form-opening fixtures', () => {
       };
 
       if (url.pathname === '/ashby-job') {
-        html(`<!doctype html><html><body>
-          <h1>Ashby Software Engineer</h1>
-          <p>Job description only. This is not an application form.</p>
-          <header><a href="/login">Sign in</a></header>
-          <button id="apply">Apply</button>
-          <div id="mount"></div>
-          <script>
-            document.getElementById('apply').addEventListener('click', () => {
-              document.getElementById('mount').innerHTML = ${JSON.stringify(
-                applicationFormHtml({ confirm: true }),
-              )};
-            });
-          </script>
-        </body></html>`);
+        html(
+          applyThenMountPage({
+            heading: 'Ashby Software Engineer',
+            extraNav: '<header><a href="/login">Sign in</a></header>',
+          }).replace('>Apply<', '>Apply Now<'),
+        );
         return;
       }
 
       if (url.pathname === '/greenhouse-hosted') {
-        html(`<!doctype html><html><body>
-          <p>Company career page gh_jid=8606885002 greenhouse-job-board</p>
-          <button id="apply">Apply Now</button>
-          <a href="/login">Sign in</a>
-          <div id="mount"></div>
-          <script>
-            document.getElementById('apply').addEventListener('click', () => {
-              document.getElementById('mount').innerHTML = ${JSON.stringify(
-                applicationFormHtml({ confirm: true }),
-              )};
-            });
-          </script>
-        </body></html>`);
+        html(
+          applyThenMountPage({
+            heading: 'Company career page gh_jid=8606885002 greenhouse-job-board',
+            extraNav: '<a href="/login">Sign in</a>',
+          }).replace('>Apply<', '>Apply Now<'),
+        );
         return;
       }
 
@@ -221,7 +249,7 @@ describe('PlaywrightBrowserExecutor ATS form-opening fixtures', () => {
       }
 
       if (url.pathname === '/popup-form') {
-        html(applicationFormHtml({ confirm: true }));
+        html(applicationFormPage({ confirm: true }));
         return;
       }
 
@@ -241,7 +269,7 @@ describe('PlaywrightBrowserExecutor ATS form-opening fixtures', () => {
       }
 
       if (url.pathname === '/iframe-form') {
-        html(applicationFormHtml({ confirm: true }));
+        html(applicationFormPage({ confirm: true }));
         return;
       }
 
@@ -254,51 +282,17 @@ describe('PlaywrightBrowserExecutor ATS form-opening fixtures', () => {
       }
 
       if (url.pathname === '/custom-question') {
-        html(`<!doctype html><html><body>
-          <button id="apply">Apply</button>
-          <div id="mount"></div>
-          <script>
-            document.getElementById('apply').addEventListener('click', () => {
-              document.getElementById('mount').innerHTML = ${JSON.stringify(
-                applicationFormHtml({ includeCustom: true, confirm: true }),
-              )};
-            });
-          </script>
-        </body></html>`);
+        html(applyThenMountPage({ includeCustom: true }));
         return;
       }
 
       if (url.pathname === '/multi-missing') {
-        html(`<!doctype html><html><body>
-          <button id="apply">Apply</button>
-          <div id="mount"></div>
-          <script>
-            document.getElementById('apply').addEventListener('click', () => {
-              document.getElementById('mount').innerHTML = ${JSON.stringify(
-                applicationFormHtml({
-                  includeCustom: true,
-                  extraRequired: true,
-                  confirm: true,
-                }),
-              )};
-            });
-          </script>
-        </body></html>`);
+        html(applyThenMountPage({ includeCustom: true, extraRequired: true }));
         return;
       }
 
       if (url.pathname === '/no-confirm') {
-        html(`<!doctype html><html><body>
-          <button id="apply">Apply</button>
-          <div id="mount"></div>
-          <script>
-            document.getElementById('apply').addEventListener('click', () => {
-              document.getElementById('mount').innerHTML = ${JSON.stringify(
-                applicationFormHtml({ confirm: false }),
-              )};
-            });
-          </script>
-        </body></html>`);
+        html(applyThenMountPage({ confirm: false }));
         return;
       }
 
@@ -310,19 +304,12 @@ describe('PlaywrightBrowserExecutor ATS form-opening fixtures', () => {
       }
 
       if (url.pathname === '/login-nav') {
-        html(`<!doctype html><html><body>
-          <header><a href="/login">Sign in</a></header>
-          <button id="apply">Apply</button>
-          <footer>Log in to the employer portal</footer>
-          <div id="mount"></div>
-          <script>
-            document.getElementById('apply').addEventListener('click', () => {
-              document.getElementById('mount').innerHTML = ${JSON.stringify(
-                applicationFormHtml({ confirm: true }),
-              )};
-            });
-          </script>
-        </body></html>`);
+        html(
+          applyThenMountPage({
+            extraNav:
+              '<header><a href="/login">Sign in</a></header><footer>Log in to the employer portal</footer>',
+          }),
+        );
         return;
       }
 
@@ -346,7 +333,7 @@ describe('PlaywrightBrowserExecutor ATS form-opening fixtures', () => {
       }
 
       if (url.pathname === '/boards.greenhouse.io/application') {
-        html(applicationFormHtml({ confirm: true }));
+        html(applicationFormPage({ confirm: true }));
         return;
       }
 

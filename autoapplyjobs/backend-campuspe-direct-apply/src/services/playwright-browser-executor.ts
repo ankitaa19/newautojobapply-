@@ -498,7 +498,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
     const beforeUrl = page.url();
     const popupPromise = page
       .context()
-      .waitForEvent('page', { timeout: Math.min(this.options.timeoutMs, 8_000) })
+      .waitForEvent('page', { timeout: 2_000 })
       .catch(() => null);
 
     try {
@@ -575,7 +575,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
     const href = await link.getAttribute('href').catch(() => null);
     const popupPromise = page
       .context()
-      .waitForEvent('page', { timeout: 8_000 })
+      .waitForEvent('page', { timeout: 2_000 })
       .catch(() => null);
     try {
       await link.click({ timeout: this.options.timeoutMs });
