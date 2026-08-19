@@ -494,10 +494,7 @@ describe('PlaywrightBrowserExecutor controlled fixtures', () => {
     });
     expect(result.status).toBe('needs_review');
     expect(result.submitted).toBe(false);
-    expect(
-      result.failure_reason === 'missing_required_answer' ||
-        result.failure_reason === 'missing_required_resume',
-    ).toBe(true);
+    expect(result.failure_reason).toBe('resume_download_failed');
   }, 60_000);
 
   it('fills supported fields, uploads resume, and confirms submission', async () => {
