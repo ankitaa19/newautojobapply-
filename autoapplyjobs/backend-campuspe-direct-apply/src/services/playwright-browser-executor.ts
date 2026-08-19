@@ -1,3 +1,5 @@
+import type { ElementHandle, Frame, Locator, Page } from 'playwright-core';
+
 import type { Logger } from '../utils/logger';
 import { createLogger } from '../utils/logger';
 import { detectAts, type DetectedAts } from './browser-ats';
@@ -16,6 +18,37 @@ import type {
   BrowserExecutor,
   BrowserExecutorResult,
 } from './browser-auto-submit.service';
+
+/**
+ * Shared structural surface for Page and Frame so fill/submit/validation
+ * work whether the application UI is on the original tab, a popup, or iframe.
+ */
+export type FormTarget = Pick<
+  Page,
+  'locator' | 'evaluate' | 'getByRole' | 'waitForTimeout'
+> & {
+  url(): string;
+};
+
+export type FormOpenStrategy =
+  | 'already_visible'
+  | 'same_page'
+  | 'navigation'
+  | 'popup'
+  | 'iframe'
+  | 'greenhouse_link';
+
+export type FormOpenResult =
+  | {
+      ok: true;
+      target: FormTarget;
+      strategy: FormOpenStrategy;
+      page: Page;
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
 
 export interface PlaywrightBrowserExecutorOptions {
   enabled: boolean;
@@ -90,6 +123,8 @@ interface BrowserAttemptDiagnostics {
   final_page_url: string;
   detected_ats: DetectedAts;
   detected_blocker: string | null;
+  form_open_strategy: FormOpenStrategy | null;
+  form_open_result: string;
   field_count: number;
   filled_field_count: number;
   unresolved_required_fields: string[];
@@ -101,6 +136,38 @@ interface BrowserAttemptDiagnostics {
   final_executor_status: string | null;
   failure_reason: string | null;
 }
+
+const APPLICATION_FORM_CONTAINERS = [
+  '#application-form',
+  'form#application-form',
+  'form[id*="application" i]',
+  'form[class*="application" i]',
+  'form[action*="application" i]',
+  '[data-testid="application-form"]',
+  '[data-testid*="application-form"]',
+  '[data-qa="application-form"]',
+  '.ashby-application-form',
+  '[data-ashby-application]',
+  '#ashby-application-form',
+  '#grnhse_app',
+  '#grnhse_iframe',
+  '.greenhouse-application-form',
+].join(', ');
+
+const APPLICATION_CONTROL_HINTS = [
+  'input[type="file"]',
+  'input[name*="first" i]',
+  'input[name*="last" i]',
+  'input[name*="full_name" i]',
+  'input[name*="email" i]',
+  'input[autocomplete="email"]',
+  'input[type="email"]',
+  'textarea[name*="cover" i]',
+  'input[name*="resume" i]',
+  'input[name*="phone" i]',
+].join(', ');
+
+const APPLY_NAME_RE = /^(apply now|apply for this job|apply)$/i;
 
 function readControlMeta(inputEl: EvaluatedFormElement): ControlMeta {
   const id = inputEl.id;
@@ -206,6 +273,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
 
     try {
       const page = await browser.newPage();
+      let activePage = page;
       page.setDefaultTimeout(this.options.timeoutMs);
 
       const diagnostics: BrowserAttemptDiagnostics = {
@@ -216,6 +284,8 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
         final_page_url: input.targetUrl,
         detected_ats: detectAts(input.targetUrl),
         detected_blocker: null,
+        form_open_strategy: null,
+        form_open_result: 'not_attempted',
         field_count: 0,
         filled_field_count: 0,
         unresolved_required_fields: [],
@@ -231,7 +301,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
       const finish = async (
         result: BrowserExecutorResult,
       ): Promise<BrowserExecutorResult> => {
-        diagnostics.final_page_url = page.url();
+        diagnostics.final_page_url = activePage.url();
         diagnostics.final_executor_status = result.status;
         diagnostics.failure_reason = result.failure_reason ?? null;
         this.logger.info(
@@ -271,7 +341,39 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
         });
       }
 
-      const filled = await this.fillForm(page, input);
+      const opened = await this.openApplicationForm(page, diagnostics.detected_ats);
+      if (!opened.ok) {
+        diagnostics.form_open_result = opened.reason;
+        return finish({
+          status: 'needs_review',
+          submitted: false,
+          confirmed: false,
+          failure_reason: opened.reason,
+        });
+      }
+
+      const formPage = opened.page;
+      activePage = formPage;
+      const target = opened.target;
+      diagnostics.form_open_strategy = opened.strategy;
+      diagnostics.form_open_result = opened.strategy;
+      diagnostics.detected_ats = detectAts(
+        formPage.url(),
+        await formPage.content().catch(() => ''),
+      );
+
+      const openedBlocker = await this.detectBlocker(target);
+      if (openedBlocker) {
+        diagnostics.detected_blocker = openedBlocker;
+        return finish({
+          status: 'manual_action_required',
+          submitted: false,
+          confirmed: false,
+          failure_reason: openedBlocker,
+        });
+      }
+
+      const filled = await this.fillForm(target, formPage, input);
       diagnostics.field_count = filled.fieldsDiscovered.length;
       diagnostics.filled_field_count = filled.fieldsFilled.length;
       diagnostics.unresolved_required_fields = filled.unresolvedRequiredFields.map(
@@ -288,7 +390,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
         });
       }
 
-      const submit = await this.findSubmitButton(page);
+      const submit = await this.findSubmitButton(target);
       if (!submit) {
         return finish({
           status: 'needs_review',
@@ -322,12 +424,12 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
       }
 
       await Promise.race([
-        page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined),
-        page.waitForTimeout(3000),
+        formPage.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined),
+        formPage.waitForTimeout(3000),
       ]);
-      await page.waitForTimeout(1500);
+      await formPage.waitForTimeout(1500);
 
-      const postSubmitBlocker = await this.detectBlocker(page);
+      const postSubmitBlocker = await this.detectBlocker(target);
       if (postSubmitBlocker) {
         diagnostics.detected_blocker = postSubmitBlocker;
         return finish({
@@ -338,7 +440,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
         });
       }
 
-      const validationErrors = await this.detectValidationErrors(page);
+      const validationErrors = await this.detectValidationErrors(target);
       diagnostics.validation_errors = validationErrors;
       if (validationErrors.length > 0) {
         return finish({
@@ -349,7 +451,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
         });
       }
 
-      const confirmed = await this.detectConfirmation(page);
+      const confirmed = await this.detectConfirmation(target, formPage);
       diagnostics.confirmation_evidence = confirmed;
       if (!confirmed) {
         return finish({
@@ -364,7 +466,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
         status: 'submitted',
         submitted: true,
         confirmed: true,
-        external_application_id: await this.extractApplicationId(page),
+        external_application_id: await this.extractApplicationId(formPage, target),
         evidence: confirmed,
       });
     } finally {
@@ -372,8 +474,233 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
     }
   }
 
+  private async openApplicationForm(
+    page: Page,
+    ats: DetectedAts,
+  ): Promise<FormOpenResult> {
+    const immediate = await this.resolveFormTarget(page, page);
+    if (immediate) {
+      return { ok: true, target: immediate.target, strategy: 'already_visible', page: immediate.page };
+    }
+
+    const greenhouseFollow = await this.followGreenhouseExposedLink(page);
+    if (greenhouseFollow) return greenhouseFollow;
+
+    const apply = await this.findApplyAction(page);
+    if (!apply) {
+      const late = await this.waitForFormTarget(page, page, 2_500);
+      if (late) {
+        return { ok: true, target: late.target, strategy: late.strategy, page: late.page };
+      }
+      return { ok: false, reason: 'application_form_not_found' };
+    }
+
+    const beforeUrl = page.url();
+    const popupPromise = page
+      .context()
+      .waitForEvent('page', { timeout: 2_000 })
+      .catch(() => null);
+
+    try {
+      await apply.click({ timeout: this.options.timeoutMs });
+    } catch (error) {
+      this.logger.warn(
+        {
+          event: 'browser_auto_submit_apply_click_failed',
+          error: error instanceof Error ? error.message : String(error),
+        },
+        'apply action click failed',
+      );
+      return { ok: false, reason: 'application_form_not_found' };
+    }
+
+    const popup = await popupPromise;
+    if (popup) {
+      await popup.waitForLoadState('domcontentloaded').catch(() => undefined);
+      await popup.waitForTimeout(500);
+      const popupTarget = await this.waitForFormTarget(popup, popup, 6_000);
+      if (popupTarget) {
+        return { ok: true, target: popupTarget.target, strategy: 'popup', page: popupTarget.page };
+      }
+    }
+
+    await Promise.race([
+      page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => undefined),
+      page.waitForTimeout(800),
+    ]);
+
+    const afterClick = await this.waitForFormTarget(page, page, 8_000);
+    if (afterClick) {
+      const navigated = page.url() !== beforeUrl;
+      const strategy: FormOpenStrategy =
+        afterClick.strategy === 'iframe'
+          ? 'iframe'
+          : navigated
+            ? 'navigation'
+            : 'same_page';
+      return { ok: true, target: afterClick.target, strategy, page: afterClick.page };
+    }
+
+    if (ats === 'greenhouse') {
+      const retryGh = await this.followGreenhouseExposedLink(page);
+      if (retryGh) return retryGh;
+    }
+
+    return { ok: false, reason: 'application_form_not_found' };
+  }
+
+  private async followGreenhouseExposedLink(page: Page): Promise<FormOpenResult | null> {
+    const iframe = page.locator('iframe[src*="greenhouse"], iframe[id*="grnhse"], iframe[name*="grnhse"]').first();
+    if ((await iframe.count().catch(() => 0)) > 0) {
+      const handle = await iframe.elementHandle().catch(() => null);
+      const frame = handle ? await handle.contentFrame().catch(() => null) : null;
+      if (frame && (await this.hasFormEvidence(frame))) {
+        return { ok: true, target: frame, strategy: 'iframe', page };
+      }
+    }
+
+    const link = page
+      .locator(
+        [
+          'a[href*="greenhouse.io"]',
+          'a[href*="boards.greenhouse"]',
+          'a[href*="grnhse"]',
+          'a[data-mapped="apply"]',
+        ].join(', '),
+      )
+      .first();
+    if ((await link.count().catch(() => 0)) === 0) return null;
+    if (!(await link.isVisible().catch(() => false))) return null;
+
+    const href = await link.getAttribute('href').catch(() => null);
+    const popupPromise = page
+      .context()
+      .waitForEvent('page', { timeout: 2_000 })
+      .catch(() => null);
+    try {
+      await link.click({ timeout: this.options.timeoutMs });
+    } catch {
+      if (href) {
+        try {
+          await page.goto(new URL(href, page.url()).toString(), {
+            waitUntil: 'domcontentloaded',
+            timeout: this.options.timeoutMs,
+          });
+        } catch {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+
+    const popup = await popupPromise;
+    if (popup) {
+      await popup.waitForLoadState('domcontentloaded').catch(() => undefined);
+      const found = await this.waitForFormTarget(popup, popup, 6_000);
+      if (found) return { ok: true, target: found.target, strategy: 'popup', page: found.page };
+    }
+
+    const found = await this.waitForFormTarget(page, page, 6_000);
+    if (found) {
+      return {
+        ok: true,
+        target: found.target,
+        strategy: found.strategy === 'iframe' ? 'iframe' : 'greenhouse_link',
+        page: found.page,
+      };
+    }
+    return null;
+  }
+
+  private async findApplyAction(page: Page): Promise<Locator | null> {
+    const roles: Array<'button' | 'link'> = ['button', 'link'];
+    for (const role of roles) {
+      const exact = page.getByRole(role, { name: APPLY_NAME_RE }).first();
+      if ((await exact.count().catch(() => 0)) > 0 && (await exact.isVisible().catch(() => false))) {
+        return exact;
+      }
+    }
+
+    const fallback = page
+      .locator('a, button, [role="button"]')
+      .filter({ hasText: /^(apply now|apply for this job|apply)$/i })
+      .first();
+    if ((await fallback.count().catch(() => 0)) > 0 && (await fallback.isVisible().catch(() => false))) {
+      return fallback;
+    }
+    return null;
+  }
+
+  private async waitForFormTarget(
+    page: Page,
+    root: Page,
+    timeoutMs: number,
+  ): Promise<{ target: FormTarget; strategy: FormOpenStrategy; page: Page } | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const resolved = await this.resolveFormTarget(page, root);
+      if (resolved) return resolved;
+      await page.waitForTimeout(250);
+    }
+    return this.resolveFormTarget(page, root);
+  }
+
+  private async resolveFormTarget(
+    page: Page,
+    root: Page,
+  ): Promise<{ target: FormTarget; strategy: FormOpenStrategy; page: Page } | null> {
+    if (await this.hasFormEvidence(root)) {
+      return { target: root, strategy: 'already_visible', page: root };
+    }
+
+    for (const frame of root.frames()) {
+      if (frame === root.mainFrame()) continue;
+      if (await this.hasFormEvidence(frame)) {
+        return { target: frame, strategy: 'iframe', page: root };
+      }
+    }
+
+    if (page !== root && (await this.hasFormEvidence(page))) {
+      return { target: page, strategy: 'already_visible', page };
+    }
+
+    return null;
+  }
+
+  private async hasFormEvidence(target: FormTarget): Promise<boolean> {
+    const container = target.locator(APPLICATION_FORM_CONTAINERS).first();
+    const containerVisible = (await container.count().catch(() => 0)) > 0
+      && (await container.isVisible().catch(() => false));
+
+    const hinted = target.locator(APPLICATION_CONTROL_HINTS);
+    let hintedVisible = 0;
+    const hintedCount = Math.min(await hinted.count().catch(() => 0), 12);
+    for (let i = 0; i < hintedCount; i += 1) {
+      if (await hinted.nth(i).isVisible().catch(() => false)) hintedVisible += 1;
+    }
+
+    if (containerVisible && hintedVisible > 0) return true;
+    if (hintedVisible >= 2) return true;
+
+    const file = target.locator('input[type="file"]').first();
+    if ((await file.count().catch(() => 0)) > 0 && (await file.isVisible().catch(() => false))) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private owningPage(target: FormTarget, fallback: Page): Page {
+    if ('page' in target && typeof (target as Frame).page === 'function') {
+      return (target as Frame).page();
+    }
+    return fallback;
+  }
+
   private async fillForm(
-    page: import('playwright-core').Page,
+    target: FormTarget,
+    page: Page,
     input: Parameters<BrowserExecutor['submit']>[0],
   ): Promise<FillFormResult> {
     const names = fullNameParts(input.student.full_name);
@@ -449,19 +776,26 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
 
     if (resumeUrl) {
       resumeFile = await this.downloadResume(resumeUrl);
-      resumeUploadResult = resumeFile ? 'downloaded' : 'download_failed';
+      if (resumeFile) {
+        resumeUploadResult = 'downloaded';
+      } else if (isPlaceholderResumeUrl(resumeUrl)) {
+        resumeUploadResult = 'placeholder_rejected';
+      } else {
+        resumeUploadResult = 'download_failed';
+      }
       if (!resumeFile) {
         this.logger.warn(
           {
             event: 'browser_auto_submit_resume_download_failed',
             application_key: input.payload.application_key,
+            resume_upload_result: resumeUploadResult,
           },
           'resume download failed',
         );
       }
     }
 
-    const controls = await page
+    const controls = await target
       .locator(
         [
           'input',
@@ -581,7 +915,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
           meta.ariaAutocomplete === 'list' ||
           meta.ariaHasPopup === 'listbox'
         ) {
-          const handled = await this.fillCombobox(page, control, answer);
+          const handled = await this.fillCombobox(target, page, control, answer);
           if (handled) {
             fieldsFilled.push(diagnostic);
           } else if (meta.required) {
@@ -624,7 +958,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
 
       return {
         canSubmit: false,
-        reason: 'missing_required_answer',
+        reason: this.resumeFailureReason(uniqueMissing, resumeUploadResult) ?? 'missing_required_answer',
         fieldsDiscovered,
         fieldsFilled,
         unresolvedRequiredFields: uniqueMissing.map((field) =>
@@ -634,11 +968,11 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
       };
     }
 
-    const stillUnresolved = await this.collectUnresolvedRequiredFields(page);
+    const stillUnresolved = await this.collectUnresolvedRequiredFields(target);
     if (stillUnresolved.length > 0) {
       return {
         canSubmit: false,
-        reason: 'missing_required_answer',
+        reason: this.resumeFailureReason(stillUnresolved, resumeUploadResult) ?? 'missing_required_answer',
         fieldsDiscovered,
         fieldsFilled,
         unresolvedRequiredFields: stillUnresolved.map((field) =>
@@ -656,6 +990,27 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
       unresolvedRequiredFields: [],
       resumeUploadResult,
     };
+  }
+
+  private resumeFailureReason(
+    unresolved: ControlMeta[],
+    resumeUploadResult: string,
+  ): string | null {
+    const requiredFile = unresolved.some((field) => field.type === 'file');
+    if (!requiredFile) return null;
+    if (
+      resumeUploadResult === 'download_failed' ||
+      resumeUploadResult === 'placeholder_rejected'
+    ) {
+      return 'resume_download_failed';
+    }
+    if (resumeUploadResult === 'upload_failed') {
+      return 'resume_upload_failed';
+    }
+    if (resumeUploadResult === 'missing_required_resume') {
+      return 'resume_download_failed';
+    }
+    return null;
   }
 
   private toFieldDiagnostic(field: ControlMeta): FieldDiagnostic {
@@ -682,7 +1037,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
   }
 
   private async fillNativeSelect(
-    control: import('playwright-core').ElementHandle,
+    control: ElementHandle,
     answer: string,
   ): Promise<boolean> {
     const byLabel = await control
@@ -730,9 +1085,9 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
   }
 
   private async collectUnresolvedRequiredFields(
-    page: import('playwright-core').Page,
+    target: FormTarget,
   ): Promise<ControlMeta[]> {
-    const fields = await page
+    const fields = await target
       .locator(
         [
           'input[required]',
@@ -779,25 +1134,27 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
   }
 
   private async fillCombobox(
-    page: import('playwright-core').Page,
-    control: import('playwright-core').ElementHandle,
+    target: FormTarget,
+    page: Page,
+    control: ElementHandle,
     answer: string,
   ): Promise<boolean> {
     try {
+      const owner = this.owningPage(target, page);
       await control.click();
       await control.fill('').catch(() => undefined);
       await control.fill(answer).catch(async () => {
-        await page.keyboard.type(answer, { delay: 20 });
+        await owner.keyboard.type(answer, { delay: 20 });
       });
-      await page.waitForTimeout(400);
+      await target.waitForTimeout(400);
 
-      const exactOption = page.getByRole('option', { name: answer, exact: true }).first();
+      const exactOption = target.getByRole('option', { name: answer, exact: true }).first();
       if ((await exactOption.count()) > 0) {
         await exactOption.click();
         return true;
       }
 
-      const fuzzyOption = page
+      const fuzzyOption = target
         .getByRole('option', {
           name: new RegExp(this.escapeRegExp(answer), 'i'),
         })
@@ -819,7 +1176,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
         return true;
       }
 
-      await page.keyboard.press('Escape').catch(() => undefined);
+      await owner.keyboard.press('Escape').catch(() => undefined);
       return false;
     } catch (error) {
       this.logger.warn(
@@ -889,20 +1246,42 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
     }
   }
 
-  private async findSubmitButton(
-    page: import('playwright-core').Page,
-  ): Promise<import('playwright-core').Locator | null> {
-    const candidates = [
-      page.getByRole('button', { name: /submit application/i }).first(),
-      page.getByRole('button', { name: /submit/i }).first(),
-      page.getByRole('button', { name: /send application/i }).first(),
-      page.getByRole('button', { name: /complete application/i }).first(),
-      page.locator('input[type="submit"]').first(),
-    ];
+  private async findSubmitButton(target: FormTarget): Promise<Locator | null> {
+    const scoped = target.locator(
+      [
+        '#application-form',
+        'form#application-form',
+        'form[id*="application" i]',
+        'form[class*="application" i]',
+        '[data-testid="application-form"]',
+        '[data-qa="application-form"]',
+        '.ashby-application-form',
+        '.greenhouse-application-form',
+        'form',
+      ].join(', '),
+    ).first();
 
-    for (const candidate of candidates) {
-      if ((await candidate.count()) > 0 && (await candidate.isVisible().catch(() => false))) {
-        return candidate;
+    const scopes: Array<FormTarget | Locator> = [];
+    if ((await scoped.count().catch(() => 0)) > 0) scopes.push(scoped);
+    scopes.push(target);
+
+    for (const scope of scopes) {
+      const candidates = [
+        scope.getByRole('button', { name: /submit application/i }).first(),
+        scope.getByRole('button', { name: /send application/i }).first(),
+        scope.getByRole('button', { name: /complete application/i }).first(),
+        scope.getByRole('button', { name: /^submit$/i }).first(),
+        scope.locator('input[type="submit"]').first(),
+      ];
+
+      for (const candidate of candidates) {
+        if ((await candidate.count()) > 0 && (await candidate.isVisible().catch(() => false))) {
+          const label = ((await candidate.innerText().catch(() => '')) ||
+            (await candidate.getAttribute('value').catch(() => '')) ||
+            '').trim();
+          if (/^apply(\s+now)?$/i.test(label)) continue;
+          return candidate;
+        }
       }
     }
 
@@ -914,10 +1293,10 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
    * Header/footer "Sign in" text alone must NOT trigger login_required.
    */
   private async detectBlocker(
-    page: import('playwright-core').Page,
+    target: FormTarget,
   ): Promise<string | null> {
     // Stringify the browser function so TypeScript does not require DOM libs.
-    const signal = await page
+    const signal = await target
       .evaluate(`(() => {
         const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
         const url = window.location.href.toLowerCase();
@@ -1006,7 +1385,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
   }
 
   private async detectValidationErrors(
-    page: import('playwright-core').Page,
+    target: FormTarget,
   ): Promise<string[]> {
     const selectors = [
       '[aria-invalid="true"]',
@@ -1019,7 +1398,7 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
 
     const errors: string[] = [];
     for (const selector of selectors) {
-      const locator = page.locator(selector);
+      const locator = target.locator(selector);
       const count = await locator.count().catch(() => 0);
       const limit = Math.min(count, 20);
       for (let index = 0; index < limit; index += 1) {
@@ -1032,49 +1411,65 @@ export class PlaywrightBrowserExecutor implements BrowserExecutor {
   }
 
   private async detectConfirmation(
-    page: import('playwright-core').Page,
+    target: FormTarget,
+    page: Page,
   ): Promise<string | null> {
     await page.waitForTimeout(1000);
 
-    const confirmationDom = page.locator(
-      [
-        '[data-testid="application-confirmation"]',
-        '[data-qa="application-confirmation"]',
-        '.application-confirmation',
-        '#application_confirmation',
-        '.greenhouse-confirmation',
-        '.ashby-application-form-success',
-      ].join(', '),
-    );
-    if ((await confirmationDom.count().catch(() => 0)) > 0) {
-      const text = await confirmationDom.first().innerText().catch(() => '');
-      if (text.trim()) return `confirmation_dom:${text.trim().slice(0, 200)}`;
-      return 'confirmation_dom';
+    const selectors = [
+      '[data-testid="application-confirmation"]',
+      '[data-qa="application-confirmation"]',
+      '.application-confirmation',
+      '#application_confirmation',
+      '.greenhouse-confirmation',
+      '.ashby-application-form-success',
+    ].join(', ');
+
+    for (const root of [target, page]) {
+      const confirmationDom = root.locator(selectors);
+      if ((await confirmationDom.count().catch(() => 0)) > 0) {
+        const text = await confirmationDom.first().innerText().catch(() => '');
+        if (text.trim()) return `confirmation_dom:${text.trim().slice(0, 200)}`;
+        return 'confirmation_dom';
+      }
     }
 
-    const text = await page
-      .locator('body')
-      .innerText({ timeout: 5000 })
-      .catch(() => '');
-    const textMatch = CONFIRMATION_PATTERNS.find((pattern) => pattern.test(text));
-    if (textMatch) return textMatch.source;
+    for (const root of [target, page]) {
+      const text = await root
+        .locator('body')
+        .innerText({ timeout: 5000 })
+        .catch(() => '');
+      const textMatch = CONFIRMATION_PATTERNS.find((pattern) => pattern.test(text));
+      if (textMatch) return textMatch.source;
+    }
 
-    const url = page.url();
-    if (/thank[-_]?you|confirmation|application[-_]?submitted|success/.test(url)) {
-      return `confirmation_url:${url}`;
+    for (const candidate of page.context().pages()) {
+      const url = candidate.url();
+      if (/thank[-_]?you|confirmation|application[-_]?submitted|success/.test(url)) {
+        return `confirmation_url:${url}`;
+      }
     }
 
     return null;
   }
 
   private async extractApplicationId(
-    page: import('playwright-core').Page,
+    page: Page,
+    target?: FormTarget,
   ): Promise<string | null> {
-    const url = page.url();
-    const match =
-      url.match(/application[_-]?id=([^&]+)/i) ??
-      url.match(/confirmation\/([^/?#]+)/i);
-    return match?.[1] ? decodeURIComponent(match[1]) : null;
+    const urls = [
+      target?.url(),
+      page.url(),
+      ...page.context().pages().map((candidate) => candidate.url()),
+    ].filter((value): value is string => Boolean(value));
+
+    for (const url of urls) {
+      const match =
+        url.match(/application[_-]?id=([^&]+)/i) ??
+        url.match(/confirmation\/([^/?#]+)/i);
+      if (match?.[1]) return decodeURIComponent(match[1]);
+    }
+    return null;
   }
 
   private escapeRegExp(value: string): string {
